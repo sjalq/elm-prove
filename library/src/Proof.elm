@@ -77,6 +77,12 @@ claim _ _ =
 
 
 {-| Propositional equality between two Elm expressions of the same type.
+
+Symbolic integer algebra models exact integers. Applying such an identity
+to a JavaScript execution requires all intermediate additions, subtractions
+and multiplications to stay in the safe integer range. Concrete reductions
+stop at that boundary. Floating-point operations are outside the model.
+
 -}
 equal : a -> a -> Prop
 equal _ _ =

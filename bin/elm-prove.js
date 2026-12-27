@@ -8,7 +8,7 @@ const ROOT = path.resolve(__dirname, '..');
 const BUNDLE_PATH = path.join(ROOT, 'dist', 'elm-prove.js');
 
 function usage() {
-  console.log(`elm-prove — Zero-syntax theorem prover for Elm
+  console.log(`elm-prove, Zero-syntax theorem prover for Elm
 
 Usage:
   elm-prove check [dir-or-file ...] [--spec] [--certificate=<out.json>] [--json]
@@ -17,46 +17,83 @@ Usage:
 `);
 }
 
-function walkElmFiles(targetPath) {
-  const resolved = path.resolve(targetPath);
-  if (!fs.existsSync(resolved)) {
-    throw new Error(`Path not found: ${targetPath}`);
-  }
-  const stat = fs.statSync(resolved);
-  if (stat.isFile()) {
-    return resolved.endsWith('.elm') ? [resolved] : [];
-  }
-  const results = [];
-  const skip = new Set(['elm-stuff', 'node_modules', '.git', 'dist', 'tests']);
-  function recurse(dir) {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (skip.has(entry.name)) continue;
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        recurse(full);
-      } else if (entry.isFile() && entry.name.endsWith('.elm')) {
-        results.push(full);
-      }
-    }
-  }
-  recurse(resolved);
-  results.sort();
-  return results;
+function readText(file) {
+  return new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file));
 }
 
-function readSourceFiles(paths) {
-  const seen = new Set();
-  const files = [];
-  for (const p of paths) {
-    const abs = path.resolve(p);
-    if (seen.has(abs)) continue;
-    seen.add(abs);
-    files.push({
-      path: path.relative(process.cwd(), abs) || abs,
-      content: fs.readFileSync(abs, 'utf8'),
+function readBundle(file) {
+  const source = readText(file);
+  // All numeric fields in this format are exact integer tokens. Check them
+  // before JSON.parse can round, underflow, or turn an exponent into Infinity.
+  const tokens = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?/gu;
+  for (const [token] of source.matchAll(tokens)) {
+    if (!token.startsWith('"') && (!/^-?\d+$/.test(token) || !Number.isSafeInteger(Number(token)))) {
+      throw new Error('Certificate numbers must be safe integer literals');
+    }
+  }
+  return JSON.parse(source);
+}
+
+function readSourceFiles(targets) {
+  const directories = new Set();
+  const paths = new Set();
+  const skip = new Set(['elm-stuff', 'node_modules', '.git', 'dist', 'tests']);
+  function visit(file, explicit) {
+    const real = fs.realpathSync(file);
+    const stat = fs.statSync(real);
+    if (stat.isDirectory()) {
+      if (directories.has(real)) return;
+      directories.add(real);
+      for (const name of fs.readdirSync(real).sort()) {
+        if (!skip.has(name)) visit(path.join(real, name), false);
+      }
+    } else if (stat.isFile() && file.endsWith('.elm')) {
+      paths.add(real);
+    } else if (explicit) {
+      throw new Error('Expected an Elm file or directory at ' + file);
+    }
+  }
+  for (const target of targets) visit(path.resolve(target), true);
+  if (!paths.size) throw new Error('No Elm source files found');
+  return Array.from(paths, file => ({
+    path: path.relative(process.cwd(), file),
+    content: readText(file),
+  }));
+}
+
+function publishBundle(output, files, results) {
+  const destination = path.resolve(output);
+  if (destination.endsWith('.elm')) throw new Error('Refusing to replace Elm source ' + output);
+  if (fs.existsSync(destination)) {
+    const stat = fs.statSync(destination);
+    if (!stat.isFile() || files.some(file => {
+      const input = fs.statSync(file.path);
+      return input.dev === stat.dev && input.ino === stat.ino;
+    })) throw new Error('Certificate output aliases an input or is not a file');
+  }
+  const certificates = [];
+  for (const result of results) {
+    if (result.kind === 'registration') continue;
+    if (!result.passed || !result.certificate) throw new Error('Incomplete certificate export');
+    certificates.push({
+      name: result.moduleName + '.' + result.name,
+      certificate: result.certificate,
     });
   }
-  return files;
+  if (!certificates.length) throw new Error('No proof certificates to export');
+  const dir = fs.mkdtempSync(path.join(path.dirname(destination), '.elm-prove-'));
+  try {
+    const staged = path.join(dir, 'bundle.json');
+    fs.writeFileSync(staged, JSON.stringify({ files, certificates }) + '\n', { flag: 'wx' });
+    fs.renameSync(staged, destination);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function printable(value) {
+  return String(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ch =>
+    '\\u{' + ch.codePointAt(0).toString(16) + '}');
 }
 
 function runWorker(payload) {
@@ -88,49 +125,52 @@ function formatReport(title, report) {
   const passed = report.results.filter((r) => r.passed).length;
   const total = report.results.length;
   const specCount = report.results.filter((r) => r.specVerified).length;
-  lines.push(`${title}: ${report.ok ? 'PASS' : 'FAIL'} (${passed}/${total} verified${specCount > 0 ? `, ${specCount} Spec.Theorem` : ''})`);
+  const registrations = report.results.filter((r) => r.kind === 'registration').length;
+  lines.push(`${title}: ${report.ok ? 'PASS' : 'FAIL'} (${passed - registrations}/${total - registrations} verified${registrations ? ", " + registrations + " registered" : ""}${specCount > 0 ? `, ${specCount} Spec.Theorem` : ''})`);
   for (const r of report.results) {
     const icon = r.passed ? '  [OK]  ' : '  [FAIL]';
     const meta = r.passed
       ? `(${r.nodeCount} nodes${r.specVerified ? `, ${r.specStepCount} spec steps` : ''})`
       : '';
-    lines.push(`${icon} ${r.moduleName}.${r.name} [${r.kind}] ${meta}`);
+    lines.push(`${icon} ${printable(r.moduleName)}.${printable(r.name)} [${printable(r.kind)}] ${meta}`);
     if (!r.passed) {
-      if (r.goal) lines.push(`          goal: ${r.goal}`);
-      for (const msgLine of String(r.message).split('\n')) {
-        lines.push(`          ${msgLine}`);
-      }
+      if (r.goal) lines.push(`          goal: ${printable(r.goal)}`);
+      lines.push('          ' + printable(r.message));
     }
   }
   for (const err of report.errors || []) {
-    lines.push(`  [ERROR] ${err}`);
+    lines.push(`  [ERROR] ${printable(err)}`);
   }
   return lines.join('\n');
 }
 
-async function main() {
-  const rawArgs = process.argv.slice(2);
-  if (rawArgs.length === 0 || rawArgs.includes('--help') || rawArgs.includes('-h')) {
-    usage();
-    process.exit(0);
-  }
+const rawArgs = process.argv.slice(2);
+const asJson = rawArgs.includes('--json');
 
+function reportResult(title, report) {
+  const text = asJson ? JSON.stringify(report, null, 2) : formatReport(title, report);
+  process.stdout.write(text + '\n');
+  process.exitCode = report.ok ? 0 : 1;
+}
+
+async function main() {
+  if (!rawArgs.length || ['-h', '--help'].includes(rawArgs[0])) return usage();
   const command = rawArgs[0];
   let requireSpec = false;
-  let asJson = false;
   let certOut = null;
   const positional = [];
-
   for (let i = 1; i < rawArgs.length; i++) {
     const arg = rawArgs[i];
     if (arg === '--spec') {
       requireSpec = true;
     } else if (arg === '--json') {
-      asJson = true;
-    } else if (arg.startsWith('--certificate=')) {
-      certOut = arg.slice('--certificate='.length);
-    } else if (arg === '--certificate' && i + 1 < rawArgs.length) {
-      certOut = rawArgs[++i];
+      continue;
+    } else if (arg === '--certificate' || arg.startsWith('--certificate=')) {
+      if (certOut || command === 'replay') throw new Error('Unexpected --certificate');
+      certOut = arg === '--certificate' ? rawArgs[++i] : arg.slice('--certificate='.length);
+      if (!certOut || certOut.startsWith('-')) throw new Error('Missing --certificate filename');
+    } else if (arg.startsWith('-')) {
+      throw new Error('Unknown option ' + arg);
     } else {
       positional.push(arg);
     }
@@ -142,8 +182,7 @@ async function main() {
 
   if (command === 'check') {
     const targets = positional.length > 0 ? positional : [process.cwd()];
-    const filePaths = targets.flatMap(walkElmFiles);
-    const files = readSourceFiles(filePaths);
+    const files = readSourceFiles(targets);
     filesForBundle = files;
     payload = {
       command: 'check',
@@ -153,9 +192,11 @@ async function main() {
     };
     title = 'elm-prove check';
   } else if (command === 'self-check') {
+    if (positional.length) throw new Error('self-check takes no positional arguments');
     const selfPaths = [
       path.join(ROOT, 'src', 'Prover', 'Elm.elm'),
       path.join(ROOT, 'src', 'Prover', 'Spec.elm'),
+      path.join(ROOT, 'src', 'Prover', 'Typing.elm'),
       path.join(ROOT, 'src', 'Prover', 'Check.elm'),
       path.join(ROOT, 'proofs', 'ElmProof.elm'),
       path.join(ROOT, 'proofs', 'CheckProof.elm'),
@@ -169,11 +210,8 @@ async function main() {
     };
     title = 'elm-prove self-check';
   } else if (command === 'replay') {
-    if (positional.length === 0) {
-      console.error('Missing certificate bundle path. Usage: elm-prove replay <bundle.json>');
-      process.exit(1);
-    }
-    const bundle = JSON.parse(fs.readFileSync(path.resolve(positional[0]), 'utf8'));
+    if (positional.length !== 1) throw new Error('replay requires exactly one certificate bundle');
+    const bundle = readBundle(positional[0]);
     payload = {
       command: 'replay',
       requireSpec,
@@ -182,37 +220,14 @@ async function main() {
     };
     title = 'elm-prove replay';
   } else {
-    console.error(`Unknown command: ${command}`);
-    usage();
-    process.exit(1);
+    throw new Error('Unknown command ' + command);
   }
 
   const report = await runWorker(payload);
-
-  if (certOut) {
-    const certs = (report.results || [])
-      .filter((r) => r.passed && r.certificate)
-      .map((r) => ({
-        name: `${r.moduleName}.${r.name}`,
-        certificate: r.certificate,
-      }));
-    const bundle = {
-      files: filesForBundle,
-      certificates: certs,
-    };
-    fs.writeFileSync(path.resolve(certOut), JSON.stringify(bundle, null, 2));
-  }
-
-  if (asJson) {
-    process.stdout.write(JSON.stringify(report, null, 2) + '\n');
-  } else {
-    process.stdout.write(formatReport(title, report) + '\n');
-  }
-
-  process.exitCode = report.ok ? 0 : 1;
+  if (certOut && report.ok) publishBundle(certOut, filesForBundle, report.results);
+  reportResult(title, report);
 }
 
-main().catch((err) => {
-  console.error(err.message || err);
-  process.exit(1);
-});
+main().catch(err => reportResult('elm-prove', {
+  ok: false, results: [], errors: [String(err.message || err)],
+}));

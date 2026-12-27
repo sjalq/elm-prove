@@ -12,8 +12,10 @@ module ElmProof exposing
     , matchVar
     , matchWild
     , orShortCircuitTrue
+    , rawRecordStable
     , stepRawMatchesIfTrue
     , stepTotalIntStuck
+    , strictBeta
     , substIntInvariant
     )
 
@@ -24,7 +26,7 @@ and is verified by `elm-prove self-check` through `Spec.replaySteps`.
 
 -}
 
-import Proof exposing (Proof, assume, auto, claim, equal, induct, refl, rewrite, when)
+import Proof exposing (Proof, claim, equal, refl, rewrite)
 import Prover.Elm as Elm exposing (Expr(..), Pattern(..), PrimOp(..), Program)
 
 
@@ -71,6 +73,22 @@ stepTotalIntStuck prog n =
 stepRawMatchesIfTrue : Program -> Expr -> Expr -> Proof
 stepRawMatchesIfTrue prog t f =
     claim (equal (Elm.stepRaw prog (EIf (EBool True) t f)) (Just t)) refl
+
+
+strictBeta : Program -> String -> Expr -> Expr -> Expr -> Proof
+strictBeta prog x body t f =
+    claim
+        (equal (Elm.stepRaw prog (EApp (ELam x body) (EIf (EBool True) t f)))
+            (Just (EApp (ELam x body) t))
+        )
+        refl
+
+
+rawRecordStable : Program -> Int -> Int -> Proof
+rawRecordStable prog x y =
+    claim
+        (equal (Elm.stepRaw prog (ERecord [ ( "z", EInt x ), ( "a", EInt y ) ])) Nothing)
+        refl
 
 
 matchWild : Expr -> Proof

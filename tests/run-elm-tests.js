@@ -7,7 +7,8 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const TESTS_DIR = __dirname;
-const outFile = path.join(os.tmpdir(), `elm-prove-tests-${process.pid}.js`);
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'elm-prove-tests-'));
+const outFile = path.join(dir, 'tests.js');
 
 try {
   const compile = spawnSync('elm', ['make', 'TestMain.elm', `--output=${outFile}`], {
@@ -17,7 +18,7 @@ try {
   if (compile.status !== 0) {
     process.stderr.write(compile.stdout || '');
     process.stderr.write(compile.stderr || '');
-    process.exit(1);
+    throw new Error('Elm test compilation failed');
   }
 
   const { Elm } = require(outFile);
@@ -35,11 +36,11 @@ try {
     if (report.error) {
       console.error(`  [ERROR] ${report.error}`);
     }
-    if (fs.existsSync(outFile)) fs.unlinkSync(outFile);
     process.exitCode = report.ok ? 0 : 1;
   });
 } catch (err) {
-  if (fs.existsSync(outFile)) fs.unlinkSync(outFile);
   console.error(err);
-  process.exit(1);
+  process.exitCode = 1;
+} finally {
+  fs.rmSync(dir, { recursive: true, force: true });
 }

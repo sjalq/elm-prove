@@ -3,6 +3,7 @@ module Prover.Prove exposing
     , SourceFile
     , VerifyReport
     , parseAndLower
+    , replayProject
     , verifyProject
     , verifySelfCheck
     )
@@ -16,27 +17,27 @@ Parses ordinary `.elm` app modules and `Proof`-importing proof modules via
 `inject`, `byCases`, `induct`, `natInduct`, `auto`, `omega`, `simp`, `todo`,
 `requires`, `terminatesBy`), and emits self-contained `Check.Certificate` DAGs.
 
-NOTHING in this module is trusted: every emitted theorem is validated by
-`Check.accept` (and, when `requireSpec` is True, expanded via `Check.expandToSpec`
-and replayed through `Spec.replaySteps` to obtain an opaque `Spec.Theorem`).
+The source frontend determines the requested statements. Every proof must
+pass `Check.accept` and yield a closed, opaque `Spec.Theorem` through
+primitive replay before it can be used by another declaration.
 
 -}
 
 import Array exposing (Array)
 import Dict exposing (Dict)
 import Elm.Parser
-import Elm.Syntax.Declaration as Decl exposing (Declaration(..))
-import Elm.Syntax.Exposing as Exposing exposing (Exposing(..), TopLevelExpose(..))
+import Elm.Syntax.Declaration exposing (Declaration(..))
 import Elm.Syntax.Expression as Syn exposing (Expression(..), Function, LetDeclaration(..))
 import Elm.Syntax.File exposing (File)
-import Elm.Syntax.Import exposing (Import)
 import Elm.Syntax.Module as SynModule
 import Elm.Syntax.Node as Node exposing (Node(..))
 import Elm.Syntax.Pattern as SynPat
-import Elm.Syntax.TypeAnnotation as TypeAnn exposing (TypeAnnotation(..))
 import Prover.Check as Check exposing (CertNode(..), Certificate, Fact)
-import Prover.Elm as Elm exposing (CtorDecl, Expr(..), FuncDecl, Pattern(..), PrimOp(..), Program, TypeDecl)
+import Prover.Elm as Elm exposing (Binder, CtorDecl, Expr(..), FuncDecl, Pattern(..), PrimOp(..), Program, Sort(..))
+import Prover.Resolve as Resolve exposing (LowerEnv, ParsedModule)
+import Prover.Self as Self
 import Prover.Spec as Spec exposing (Formula(..), IntAxiom(..), Theorem)
+import Prover.Typing as Typing
 import Set exposing (Set)
 
 
@@ -68,41 +69,20 @@ type alias VerifyReport =
     }
 
 
-type alias ParsedModule =
-    { path : String
-    , name : String
-    , file : File
-    , isProofModule : Bool
-    , isProofLib : Bool
-    }
-
-
-type alias ModuleIndex =
-    { exportedFuncs : Dict String (List String)
-    , ctorArity : Dict String Int
-    , ctorType : Dict String String
-    , typeNames : Dict String String
-    , recordAliases : Dict String (List String)
-    }
-
-
-type alias LowerEnv =
-    { modName : String
-    , aliases : Dict String String
-    , exposedFuncs : Dict String String
-    , exposedTypes : Dict String String
-    , index : ModuleIndex
-    , locals : Set String
-    , lifted : List FuncDecl
-    , counter : Int
-    }
-
-
 type alias VerifiedLemma =
     { name : String
     , formula : Formula
     , certificate : Certificate
+    , origins : Origins
     }
+
+
+type alias Origins =
+    Dict Int ( String, Int )
+
+
+type alias Draft =
+    { certificate : Certificate, origins : Origins }
 
 
 type alias Builder =
@@ -110,18 +90,26 @@ type alias Builder =
     , nodes : List CertNode
     , facts : Array Fact
     , lemmaCache : Dict String Int
+    , imports : Dict ( String, Int ) Int
+    , origins : Origins
     }
+
+
+type RecursiveCall
+    = At (List Expr) Int
+    | InContainer String Formula
 
 
 type alias ProofCtx =
     { prog : Program
     , lemmas : Dict String VerifiedLemma
     , hyps : List ( Formula, Int )
-    , paramTypes : Dict String String
+    , paramTypes : Typing.Context
     , selfName : String
     , selfParams : List String
-    , ihVar : Maybe String
-    , ihFormula : Maybe Formula
+    , recursive : List RecursiveCall
+    , decided : Set String
+    , witnessBudget : Int
     }
 
 
@@ -130,8 +118,7 @@ type alias RawProofDecl =
     , env : LowerEnv
     , func : Function
     , paramNames : List String
-    , paramTypes : Dict String String
-    , isProofReturn : Bool
+    , paramTypes : Typing.Context
     }
 
 
@@ -145,27 +132,76 @@ and `requires` call-site contracts across a set of `.elm` source files.
 -}
 verifyProject : { requireSpec : Bool } -> List SourceFile -> VerifyReport
 verifyProject opts files =
-    case parseAllFiles files of
+    runProject { requireSpec = opts.requireSpec, mode = Generate } files
+
+
+type Mode
+    = Generate
+    | Replay (Dict String Certificate)
+
+
+type alias Options =
+    { requireSpec : Bool, mode : Mode }
+
+
+{-| Only source declarations define the statement and the set of obligations.
+A replay never invokes proof search, even if a certificate is missing.
+-}
+replayProject : { requireSpec : Bool } -> List SourceFile -> List { name : String, certificate : Certificate } -> VerifyReport
+replayProject opts files entries =
+    let
+        index =
+            Dict.fromList (List.map (\entry -> ( entry.name, entry.certificate )) entries)
+
+        report =
+            runProject { requireSpec = opts.requireSpec, mode = Replay index } files
+
+        expected =
+            report.results
+                |> List.filter (\r -> r.kind /= "registration")
+                |> List.map (\r -> r.moduleName ++ "." ++ r.name)
+                |> List.sort
+
+        errors =
+            if List.isEmpty entries then
+                [ "No certificates supplied to replay" ]
+
+            else if Dict.size index /= List.length entries then
+                [ "Duplicate certificate names" ]
+
+            else if Dict.keys index /= expected then
+                [ "Certificate names do not cover the source obligations exactly" ]
+
+            else
+                []
+    in
+    { report | ok = report.ok && List.isEmpty errors, errors = report.errors ++ errors }
+        |> (if opts.requireSpec && List.any (\r -> r.moduleName == "CheckProof") report.results && Dict.member "Prover.Check.accept" report.program.funcs then
+                validateSelf
+
+            else
+                identity
+           )
+
+
+runProject : Options -> List SourceFile -> VerifyReport
+runProject opts files =
+    let
+        parsed =
+            parseAllFiles files
+    in
+    case parsed |> Result.andThen lowerAllModules of
         Err errs ->
             { ok = False
             , program = Elm.preludeProgram
-            , results = []
+            , results = Result.map (invalidDeclarations errs) parsed |> Result.withDefault []
             , errors = errs
             }
 
-        Ok parsedMods ->
+        Ok ( initialProg, proofDecls ) ->
             let
-                ( initialProg, proofDecls, appModEnvs ) =
-                    lowerAllModules parsedMods
-
-                -- Pass 1: certifies `terminatesBy` declarations through Spec.admitMeasured,
-                -- then re-runs fixed-point totality so callers of newly-certified functions
-                -- (like `Check.checkNode`/`Check.accept` calling `Check.reduce`) also become total!
-                ( progAfterMeasuresRaw, measureResults ) =
+                ( progAfterMeasures, measureResults ) =
                     processMeasures opts initialProg proofDecls
-
-                progAfterMeasures =
-                    computeTotalityFixedPoint progAfterMeasuresRaw
 
                 -- Pass 2: certifies theorem proofs in source order
                 ( theoremResults, verifiedLemmas ) =
@@ -173,84 +209,62 @@ verifyProject opts files =
 
                 -- Pass 3: certifies `requires` call-site contracts across all app modules
                 requiresResults =
-                    processRequires opts progAfterMeasures verifiedLemmas appModEnvs proofDecls
+                    processRequires opts progAfterMeasures verifiedLemmas proofDecls
 
                 allResults =
                     measureResults ++ theoremResults ++ requiresResults
 
                 allPassed =
-                    List.all .passed allResults
+                    not (List.isEmpty allResults) && List.all .passed allResults
             in
             { ok = allPassed
             , program = progAfterMeasures
             , results = allResults
-            , errors = []
+            , errors =
+                if List.isEmpty allResults then
+                    [ "No proof declarations found" ]
+
+                else
+                    []
             }
 
 
 {-| Self-verification entry point: runs `verifyProject { requireSpec = True }`
-over the actual `Prover.Elm`, `Prover.Spec`, `Prover.Check`, `ElmProof`, and
+over the actual `Prover.Elm`, `Prover.Typing`, `Prover.Spec`, `Prover.Check`, `ElmProof`, and
 `CheckProof` source files, and requires that `CheckProof.acceptSound` produces
 a closed opaque `Spec.Theorem` tying `Prover.Check.accept` to `Prover.Spec.derives`.
 -}
 verifySelfCheck : List SourceFile -> VerifyReport
 verifySelfCheck files =
+    verifyProject { requireSpec = True } files |> validateSelf
+
+
+validateSelf : VerifyReport -> VerifyReport
+validateSelf report =
     let
-        report =
-            verifyProject { requireSpec = True } files
-
-        hasAcceptSound =
-            List.any
+        checked =
+            List.filterMap
                 (\r ->
-                    r.moduleName
-                        == "CheckProof"
-                        && r.name
-                        == "acceptSound"
-                        && r.passed
-                        && r.specVerified
-                )
-                report.results
-
-        hasReduceSound =
-            List.any
-                (\r ->
-                    r.moduleName
-                        == "CheckProof"
-                        && r.name
-                        == "reduceSound"
-                        && r.passed
-                        && r.specVerified
-                )
-                report.results
-
-        hasCheckFunc =
-            Dict.member "Prover.Check.accept" report.program.funcs
-                && Dict.member "Prover.Spec.derives" report.program.funcs
-
-        extraErrors =
-            (if hasCheckFunc then
-                []
-
-             else
-                [ "Self-check missing lowered Prover.Check.accept or Prover.Spec.derives in Program" ]
-            )
-                ++ (if hasReduceSound then
-                        []
+                    if r.passed && r.specVerified then
+                        Maybe.map (\cert -> ( r.moduleName ++ "." ++ r.name, cert.goal )) r.certificate
 
                     else
-                        [ "Self-check missing Spec-verified CheckProof.reduceSound theorem" ]
-                   )
-                ++ (if hasAcceptSound then
-                        []
+                        Nothing
+                )
+                report.results
+                |> Dict.fromList
 
-                    else
-                        [ "Self-check missing Spec-verified CheckProof.acceptSound theorem" ]
-                   )
+        require ( name, expected ) =
+            if Dict.get name checked == Just expected then
+                Nothing
+
+            else
+                Just ("Self-check requires the exact Spec-verified statement " ++ name)
+
+        missing =
+            List.filterMap require Self.requirements
     in
-    { report
-        | ok = report.ok && List.isEmpty extraErrors
-        , errors = report.errors ++ extraErrors
-    }
+    { report | ok = report.ok && List.isEmpty missing, errors = report.errors ++ missing }
 
 
 {-| Parse and lower app modules into a `Prover.Elm.Program` (used by `replay` and tests).
@@ -258,14 +272,8 @@ verifySelfCheck files =
 parseAndLower : List SourceFile -> Result (List String) Program
 parseAndLower files =
     parseAllFiles files
-        |> Result.map
-            (\parsedMods ->
-                let
-                    ( prog, _, _ ) =
-                        lowerAllModules parsedMods
-                in
-                prog
-            )
+        |> Result.andThen lowerAllModules
+        |> Result.map Tuple.first
 
 
 
@@ -303,433 +311,264 @@ parseAllFiles files =
                                 modName =
                                     SynModule.moduleName (Node.value file.moduleDefinition)
                                         |> String.join "."
-
-                                importsProof =
-                                    List.any
-                                        (\(Node _ imp) -> Node.value imp.moduleName == [ "Proof" ])
-                                        file.imports
                             in
                             go rest
                                 ({ path = sf.path
                                  , name = modName
                                  , file = file
-                                 , isProofModule = importsProof
                                  , isProofLib = modName == "Proof"
                                  }
                                     :: acc
                                 )
                                 errs
     in
-    go files [] []
+    if List.isEmpty files then
+        Err [ "No Elm source files supplied" ]
+
+    else
+        go files [] [] |> Result.andThen Resolve.modules
 
 
-lowerAllModules : List ParsedModule -> ( Program, List RawProofDecl, List ( String, LowerEnv, List Function ) )
-lowerAllModules mods =
+{-| Source errors stop certification. Still associate malformed contracts
+and measures with their declarations, including unresolved target modules.
+-}
+invalidDeclarations : List String -> List ParsedModule -> List ProofResult
+invalidDeclarations errors modules =
     let
-        appMods =
-            List.filter (\m -> not m.isProofModule && not m.isProofLib) mods
-
-        proofMods =
-            List.filter (\m -> m.isProofModule && not m.isProofLib) mods
-
-        -- Build global module index (exported funcs, constructors, type names, record aliases)
         index =
-            buildModuleIndex appMods
+            Resolve.indexModules modules
 
-        -- Collect all ADT declarations into Program
-        progWithTypes =
-            List.foldl (addModuleTypes index) Elm.preludeProgram appMods
+        scan m =
+            let
+                env =
+                    Resolve.environment m.name m.file.imports index
 
-        -- Lower all app functions (and record alias constructors)
-        ( progWithRawFuncs, appModEnvs ) =
-            List.foldl
-                (\m ( pAcc, envAcc ) ->
-                    let
-                        env =
-                            makeLowerEnv m.name m.file.imports index
-
-                        ( p2, funcs ) =
-                            lowerAppModule env m.file pAcc
-                    in
-                    ( p2, envAcc ++ [ ( m.name, env, funcs ) ] )
-                )
-                ( progWithTypes, [] )
-                appMods
-
-        -- Compute conservative transitive structural totality to a fixed point:
-        -- a function becomes `isTotal = True` ONLY when it is structurally
-        -- terminating AND every other function it calls is ALREADY `isTotal = True`!
-        progWithTotality =
-            computeTotalityFixedPoint progWithRawFuncs
-
-        -- Collect raw proof declarations from proof modules
-        proofDecls =
-            List.concatMap
-                (\m ->
-                    let
-                        env =
-                            makeLowerEnv m.name m.file.imports index
-                    in
-                    extractProofDecls m.name env m.file
-                )
-                proofMods
-    in
-    ( progWithTotality, proofDecls, appModEnvs )
-
-
-buildModuleIndex : List ParsedModule -> ModuleIndex
-buildModuleIndex mods =
-    let
-        preludeCtors =
-            Dict.foldl
-                (\tName tDecl ( arAcc, tyAcc ) ->
-                    List.foldl
-                        (\c ( a1, t1 ) ->
-                            ( Dict.insert c.name c.arity a1
-                            , Dict.insert c.name tName t1
-                            )
-                        )
-                        ( arAcc, tyAcc )
-                        tDecl.ctors
-                )
-                ( Dict.empty, Dict.empty )
-                Elm.preludeProgram.types
-
-        initIndex =
-            { exportedFuncs =
-                Dict.fromList
-                    [ ( "Basics", [ "not", "identity", "always", "modBy", "negate" ] )
-                    , ( "Tuple", [ "pair", "first", "second" ] )
-                    , ( "Maybe", [ "withDefault", "map", "andThen", "map2", "map3" ] )
-                    , ( "List"
-                      , [ "append"
-                        , "length"
-                        , "map"
-                        , "foldl"
-                        , "foldr"
-                        , "filter"
-                        , "member"
-                        , "isEmpty"
-                        , "reverse"
-                        , "all"
-                        , "any"
-                        , "filterMap"
-                        , "concatMap"
-                        , "head"
-                        , "take"
-                        , "drop"
-                        , "map2"
-                        , "indexedMap"
-                        ]
-                      )
-                    , ( "Set", [ "empty", "singleton", "member", "insert", "remove", "union", "diff", "intersect", "isEmpty", "size", "fromList", "foldl" ] )
-                    , ( "Dict", [ "empty", "singleton", "isEmpty", "toList", "get", "insert", "remove", "member", "values" ] )
-                    , ( "Array", [ "empty", "length", "push", "get", "map" ] )
-                    , ( "String", [ "length", "fromInt", "fromChar", "join" ] )
-                    ]
-            , ctorArity = Tuple.first preludeCtors
-            , ctorType = Tuple.second preludeCtors
-            , typeNames =
-                Dict.fromList
-                    [ ( "Bool", "Bool" )
-                    , ( "List", "List" )
-                    , ( "Maybe", "Maybe" )
-                    , ( "Result", "Result" )
-                    , ( "Order", "Order" )
-                    , ( "Nat", "Nat" )
-                    , ( "Int", "Int" )
-                    , ( "String", "String" )
-                    , ( "Char", "Char" )
-                    ]
-            , recordAliases = Dict.empty
-            }
-    in
-    List.foldl
-        (\m idx ->
-            List.foldl
-                (\(Node _ decl) acc ->
+                classify (Node _ decl) =
                     case decl of
                         FunctionDeclaration fn ->
                             let
-                                fname =
-                                    Node.value (Node.value fn.declaration).name
+                                impl =
+                                    Node.value fn.declaration
 
-                                cur =
-                                    Dict.get m.name acc.exportedFuncs |> Maybe.withDefault []
+                                name =
+                                    Node.value impl.name
+
+                                prefix =
+                                    m.name ++ "." ++ name ++ ":"
+
+                                body =
+                                    Node.value impl.expression
+
+                                fail msg kind =
+                                    Just (failResult m.name name kind "" msg)
                             in
-                            { acc | exportedFuncs = Dict.insert m.name (fname :: cur) acc.exportedFuncs }
+                            case List.filter (String.startsWith prefix) errors |> List.head of
+                                Nothing ->
+                                    Nothing
 
-                        CustomTypeDeclaration t ->
-                            let
-                                tShort =
-                                    Node.value t.name
+                                Just error ->
+                                    if matchProofCall env "requires" body /= Nothing then
+                                        fail error "requires"
 
-                                tFull =
-                                    m.name ++ "." ++ tShort
+                                    else if matchProofCall env "terminatesBy" body /= Nothing then
+                                        fail error "measure"
 
-                                ( ar2, ty2 ) =
-                                    List.foldl
-                                        (\(Node _ ctor) ( a1, ty1 ) ->
-                                            let
-                                                cName =
-                                                    Node.value ctor.name
-                                            in
-                                            ( Dict.insert cName (List.length ctor.arguments) a1
-                                            , Dict.insert cName tFull ty1
-                                            )
-                                        )
-                                        ( acc.ctorArity, acc.ctorType )
-                                        t.constructors
-                            in
-                            { acc
-                                | ctorArity = ar2
-                                , ctorType = ty2
-                                , typeNames = Dict.insert tShort tFull acc.typeNames
-                            }
-
-                        AliasDeclaration al ->
-                            let
-                                alShort =
-                                    Node.value al.name
-
-                                alFull =
-                                    m.name ++ "." ++ alShort
-                            in
-                            case Node.value al.typeAnnotation of
-                                Record fields ->
-                                    let
-                                        fieldNames =
-                                            List.map (\(Node _ ( Node _ fName, _ )) -> fName) fields
-
-                                        cur =
-                                            Dict.get m.name acc.exportedFuncs |> Maybe.withDefault []
-                                    in
-                                    { acc
-                                        | exportedFuncs = Dict.insert m.name (alShort :: cur) acc.exportedFuncs
-                                        , recordAliases = Dict.insert alFull fieldNames acc.recordAliases
-                                    }
-
-                                _ ->
-                                    acc
+                                    else
+                                        Nothing
 
                         _ ->
-                            acc
-                )
-                idx
-                m.file.declarations
-        )
-        initIndex
-        mods
+                            Nothing
+            in
+            List.filterMap classify m.file.declarations
+    in
+    List.concatMap scan modules
 
 
-addModuleTypes : ModuleIndex -> ParsedModule -> Program -> Program
-addModuleTypes _ mod_ prog =
-    List.foldl
-        (\(Node _ decl) pAcc ->
-            case decl of
-                CustomTypeDeclaration t ->
-                    let
-                        tShort =
-                            Node.value t.name
-
-                        tFull =
-                            mod_.name ++ "." ++ tShort
-
-                        ctors =
-                            List.map
-                                (\(Node _ vc) ->
-                                    let
-                                        cName =
-                                            Node.value vc.name
-
-                                        recFields =
-                                            vc.arguments
-                                                |> List.indexedMap Tuple.pair
-                                                |> List.filterMap
-                                                    (\( idx, Node _ ann ) ->
-                                                        if isDirectTypeRef tShort ann then
-                                                            Just idx
-
-                                                        else
-                                                            Nothing
-                                                    )
-                                    in
-                                    { name = cName
-                                    , arity = List.length vc.arguments
-                                    , recFields = recFields
-                                    }
-                                )
-                                t.constructors
-                    in
-                    Elm.addType { name = tFull, ctors = ctors } pAcc
-
-                _ ->
-                    pAcc
-        )
-        prog
-        mod_.file.declarations
-
-
-isDirectTypeRef : String -> TypeAnnotation -> Bool
-isDirectTypeRef targetName ann =
-    case ann of
-        Typed (Node _ ( _, name )) args ->
-            name
-                == targetName
-                || ((name == "List" || name == "Maybe" || name == "Array")
-                        && List.any (\(Node _ a) -> isDirectTypeRef targetName a) args
-                   )
-
-        Tupled parts ->
-            List.any (\(Node _ a) -> isDirectTypeRef targetName a) parts
-
-        _ ->
-            False
-
-
-computeTotalityFixedPoint : Program -> Program
-computeTotalityFixedPoint initProg =
+lowerAllModules : List ParsedModule -> Result (List String) ( Program, List RawProofDecl )
+lowerAllModules parsed =
     let
-        allCalleesTotal prog fdecl =
-            Elm.freeVars fdecl.body
-                |> Set.remove fdecl.name
-                |> Set.foldl
-                    (\v acc ->
-                        if not acc then
-                            False
+        mods =
+            List.filter (not << .isProofLib) parsed
+
+        index =
+            Resolve.indexModules mods
+
+        declared =
+            List.foldl (Resolve.declare index) Elm.preludeProgram mods
+
+        lower m ( prog, envs ) =
+            let
+                env =
+                    Resolve.environment m.name m.file.imports index
+
+                next =
+                    lowerAppModule env m.file prog
+            in
+            ( next, ( m, env ) :: envs )
+
+        ( lowered, reversed ) =
+            List.foldl lower ( declared, [] ) mods
+
+        finish typed =
+            let
+                environments =
+                    List.reverse reversed
+
+                proofs =
+                    List.concatMap
+                        (\( m, env ) -> extractProofDecls m.name { env | program = typed } m.file)
+                        environments
+
+                withoutScripts =
+                    List.foldl (\d -> Dict.remove d.env.owner) typed.funcs proofs
+
+                program =
+                    computeTotalityFixedPoint { typed | funcs = withoutScripts }
+            in
+            ( program, proofs )
+    in
+    case ( Resolve.issues index declared mods, checkDeclarations lowered ) of
+        ( [], Ok typed ) ->
+            Ok (finish typed)
+
+        ( problems, Err errors ) ->
+            Err (problems ++ errors)
+
+        ( problems, _ ) ->
+            Err problems
+
+
+type Work
+    = Visit String
+    | Finish FuncDecl
+
+
+{-| Postorder the call graph with an explicit stack. Remove a declaration
+on entry, so a shared dependency is inspected once and a back edge cannot
+restart the traversal. A cycle has no first admissible member. Its first
+unresolved dependency will block admission when we visit the result.
+-}
+dependencyOrder : Dict String FuncDecl -> List FuncDecl
+dependencyOrder declarations =
+    let
+        walk remaining stack reversed =
+            case stack of
+                [] ->
+                    List.reverse reversed
+
+                (Finish fn) :: rest ->
+                    walk remaining rest (fn :: reversed)
+
+                (Visit name) :: rest ->
+                    case Dict.get name remaining of
+                        Nothing ->
+                            walk remaining rest reversed
+
+                        Just fn ->
+                            let
+                                pending =
+                                    Dict.remove name remaining
+
+                                enqueue dependency tail =
+                                    if Dict.member dependency pending then
+                                        Visit dependency :: tail
+
+                                    else
+                                        tail
+                            in
+                            walk pending (Set.foldl enqueue (Finish fn :: rest) (Elm.freeVars fn.body)) reversed
+    in
+    walk declarations (List.map Visit (Dict.keys declarations)) []
+
+
+{-| Infer unannotated declarations in dependency order. Only declared
+identities are put into scope. An unresolved call cannot become a free
+logical variable. Each body is checked against the completed signatures.
+-}
+checkDeclarations : Program -> Result (List String) Program
+checkDeclarations prog =
+    let
+        userFunctions =
+            Dict.diff prog.funcs Elm.preludeProgram.funcs
+
+        pending =
+            Dict.filter (\name _ -> not (Dict.member name prog.signatures)) userFunctions
+
+        infer fn p =
+            let
+                placeholder =
+                    List.foldr Typing.arrow (Generic "$return") (List.map (\x -> Generic ("$param:" ++ x)) fn.params)
+
+                seeded =
+                    { p | signatures = Dict.insert fn.name placeholder p.signatures }
+            in
+            case Typing.checkDeclaration seeded fn of
+                Ok sort ->
+                    { p | signatures = Dict.insert fn.name sort p.signatures }
+
+                Err _ ->
+                    seeded
+
+        typed =
+            List.foldl infer prog (dependencyOrder pending)
+
+        errors =
+            Dict.values userFunctions
+                |> List.filterMap
+                    (\fn ->
+                        if Set.size (Set.fromList fn.params) /= List.length fn.params then
+                            Just (fn.name ++ ": duplicate parameters")
 
                         else
-                            case Dict.get v prog.funcs of
-                                Just callee ->
-                                    callee.isTotal
+                            case Typing.checkDeclaration typed fn of
+                                Err msg ->
+                                    Just msg
 
-                                Nothing ->
-                                    True
+                                Ok inferred ->
+                                    case Dict.get fn.name typed.signatures of
+                                        Just declared ->
+                                            if not (Typing.validate typed declared) then
+                                                Just (fn.name ++ ": invalid or unsupported annotation " ++ Typing.describe declared)
+
+                                            else if not (Typing.generalEnough typed inferred declared) then
+                                                Just (fn.name ++ ": signature is more general than its implementation")
+
+                                            else
+                                                Nothing
+
+                                        Nothing ->
+                                            Just (fn.name ++ ": missing signature")
                     )
-                    True
+    in
+    if List.isEmpty errors then
+        Ok typed
 
-        stepFix prog =
-            let
-                ( nextProg, changed ) =
-                    Dict.foldl
-                        (\fname fdecl ( pAcc, ch ) ->
-                            if fdecl.isTotal then
-                                ( pAcc, ch )
+    else
+        Err errors
 
-                            else if allCalleesTotal prog fdecl && Elm.isStructurallyTerminating prog fdecl then
-                                ( Elm.addFunc { fdecl | isTotal = True } pAcc, True )
 
-                            else
-                                ( pAcc, ch )
-                        )
-                        ( prog, False )
-                        prog.funcs
-            in
-            if changed then
-                stepFix nextProg
+{-| In dependency order one pass suffices to reach the structural
+fixed point, including following a new measured admission.
+-}
+computeTotalityFixedPoint : Program -> Program
+computeTotalityFixedPoint initial =
+    let
+        admit fn prog =
+            if Elm.recursionDescends prog fn && Elm.dependenciesTotal prog fn then
+                Elm.addFunc { fn | isTotal = True } prog
 
             else
-                nextProg
+                prog
     in
-    stepFix initProg
+    Dict.filter (\_ fn -> not fn.isTotal) initial.funcs
+        |> dependencyOrder
+        |> List.foldl admit initial
 
 
-makeLowerEnv : String -> List (Node Import) -> ModuleIndex -> LowerEnv
-makeLowerEnv modName imports index =
-    let
-        selfFuncs =
-            Dict.get modName index.exportedFuncs
-                |> Maybe.withDefault []
-                |> List.foldl (\fn acc -> Dict.insert fn (modName ++ "." ++ fn) acc) Dict.empty
-
-        preludeExposed =
-            Dict.fromList
-                [ ( "not", "Basics.not" )
-                , ( "identity", "Basics.identity" )
-                , ( "always", "Basics.always" )
-                , ( "modBy", "Basics.modBy" )
-                , ( "negate", "Basics.negate" )
-                ]
-
-        ( aliases, exposedFuncs, exposedTypes ) =
-            List.foldl
-                (\(Node _ imp) ( alAcc, fnAcc, tyAcc ) ->
-                    let
-                        targetMod =
-                            String.join "." (Node.value imp.moduleName)
-
-                        alAcc2 =
-                            case imp.moduleAlias of
-                                Just (Node _ alName) ->
-                                    Dict.insert (String.join "." alName) targetMod alAcc
-
-                                Nothing ->
-                                    alAcc
-
-                        ( fnAcc2, tyAcc2 ) =
-                            case imp.exposingList of
-                                Nothing ->
-                                    ( fnAcc, tyAcc )
-
-                                Just (Node _ (All _)) ->
-                                    let
-                                        fns =
-                                            Dict.get targetMod index.exportedFuncs
-                                                |> Maybe.withDefault []
-                                                |> List.foldl (\f a -> Dict.insert f (targetMod ++ "." ++ f) a) fnAcc
-                                    in
-                                    ( fns, tyAcc )
-
-                                Just (Node _ (Explicit items)) ->
-                                    List.foldl
-                                        (\(Node _ item) ( fa, ta ) ->
-                                            case item of
-                                                FunctionExpose f ->
-                                                    ( Dict.insert f (targetMod ++ "." ++ f) fa, ta )
-
-                                                TypeOrAliasExpose t ->
-                                                    let
-                                                        full =
-                                                            targetMod ++ "." ++ t
-
-                                                        fa2 =
-                                                            if Dict.member full index.recordAliases then
-                                                                Dict.insert t full fa
-
-                                                            else
-                                                                fa
-                                                    in
-                                                    ( fa2, Dict.insert t full ta )
-
-                                                TypeExpose te ->
-                                                    ( fa, Dict.insert te.name (targetMod ++ "." ++ te.name) ta )
-
-                                                InfixExpose _ ->
-                                                    ( fa, ta )
-                                        )
-                                        ( fnAcc, tyAcc )
-                                        items
-                    in
-                    ( alAcc2, fnAcc2, tyAcc2 )
-                )
-                ( Dict.empty, Dict.union selfFuncs preludeExposed, Dict.empty )
-                imports
-    in
-    { modName = modName
-    , aliases = aliases
-    , exposedFuncs = exposedFuncs
-    , exposedTypes = exposedTypes
-    , index = index
-    , locals = Set.empty
-    , lifted = []
-    , counter = 0
-    }
-
-
-lowerAppModule : LowerEnv -> File -> Program -> ( Program, List Function )
+lowerAppModule : LowerEnv -> File -> Program -> Program
 lowerAppModule baseEnv file prog =
     List.foldl
-        (\(Node _ decl) ( pAcc, fAcc ) ->
+        (\(Node _ decl) pAcc ->
             case decl of
                 AliasDeclaration al ->
                     let
@@ -746,10 +585,10 @@ lowerAppModule baseEnv file prog =
                                     , isTotal = True
                                     }
                             in
-                            ( Elm.addFunc recDecl pAcc, fAcc )
+                            Elm.addFunc recDecl pAcc
 
                         Nothing ->
-                            ( pAcc, fAcc )
+                            pAcc
 
                 FunctionDeclaration fn ->
                     let
@@ -771,23 +610,23 @@ lowerAppModule baseEnv file prog =
                                     , isTotal = False
                                     }
                     in
-                    ( p2, fAcc ++ [ fn ] )
+                    p2
 
                 _ ->
-                    ( pAcc, fAcc )
+                    pAcc
         )
-        ( prog, [] )
+        prog
         file.declarations
 
 
 lowerFuncImpl : LowerEnv -> String -> List (Node SynPat.Pattern) -> Node Expression -> ( List String, Expr, List FuncDecl )
-lowerFuncImpl baseEnv _ argNodes bodyNode =
+lowerFuncImpl baseEnv owner argNodes bodyNode =
     let
         ( params, wrappers, locals ) =
-            lowerArgPatterns argNodes baseEnv.locals
+            lowerArgPatterns baseEnv argNodes baseEnv.locals
 
         env1 =
-            { baseEnv | locals = locals, lifted = [] }
+            { baseEnv | owner = owner, locals = locals, lifted = [] }
 
         ( bodyExpr, env2 ) =
             lowerExpr env1 bodyNode
@@ -798,15 +637,20 @@ lowerFuncImpl baseEnv _ argNodes bodyNode =
     ( params, wrappedBody, env2.lifted )
 
 
-lowerArgPatterns : List (Node SynPat.Pattern) -> Set String -> ( List String, List (Expr -> Expr), Set String )
-lowerArgPatterns argNodes initLocals =
+wrapPattern : String -> Pattern -> Expr -> Expr
+wrapPattern name pat body =
+    ECase (EVar name) [ ( pat, body ) ]
+
+
+lowerArgPatterns : LowerEnv -> List (Node SynPat.Pattern) -> Set String -> ( List String, List (Expr -> Expr), Set String )
+lowerArgPatterns env argNodes initLocals =
     let
         go idx nodes pAcc wAcc locAcc =
             case nodes of
                 [] ->
                     ( List.reverse pAcc, List.reverse wAcc, locAcc )
 
-                (Node _ pat) :: rest ->
+                ((Node _ pat) as sourcePat) :: rest ->
                     case unwrapPat pat of
                         SynPat.VarPattern v ->
                             go (idx + 1) rest (v :: pAcc) wAcc (Set.insert v locAcc)
@@ -814,39 +658,20 @@ lowerArgPatterns argNodes initLocals =
                         SynPat.AllPattern ->
                             let
                                 pName =
-                                    "$p" ++ String.fromInt idx
+                                    "$p" ++ Resolve.position sourcePat
                             in
                             go (idx + 1) rest (pName :: pAcc) wAcc (Set.insert pName locAcc)
-
-                        SynPat.RecordPattern fieldNodes ->
-                            let
-                                pName =
-                                    "$p" ++ String.fromInt idx
-
-                                fieldNames =
-                                    List.map Node.value fieldNodes
-
-                                wrapper body =
-                                    List.foldr
-                                        (\f acc -> ELet f (EAccess (EVar pName) f) acc)
-                                        body
-                                        fieldNames
-
-                                loc2 =
-                                    List.foldl Set.insert (Set.insert pName locAcc) fieldNames
-                            in
-                            go (idx + 1) rest (pName :: pAcc) (wrapper :: wAcc) loc2
 
                         other ->
                             let
                                 pName =
-                                    "$p" ++ String.fromInt idx
+                                    "$p" ++ Resolve.position sourcePat
 
                                 loweredPat =
-                                    lowerPattern other
+                                    lowerPattern env other
 
-                                wrapper body =
-                                    ECase (EVar pName) [ ( loweredPat, body ) ]
+                                wrapper =
+                                    wrapPattern pName loweredPat
 
                                 loc2 =
                                     Set.union (patternBoundVars loweredPat) (Set.insert pName locAcc)
@@ -866,8 +691,8 @@ unwrapPat pat =
             pat
 
 
-lowerPattern : SynPat.Pattern -> Pattern
-lowerPattern pat =
+lowerPattern : LowerEnv -> SynPat.Pattern -> Pattern
+lowerPattern env pat =
     case pat of
         SynPat.AllPattern ->
             PWild
@@ -888,25 +713,25 @@ lowerPattern pat =
             PInt n
 
         SynPat.FloatPattern _ ->
-            PWild
+            PCtor "$unsupported.float-pattern" []
 
         SynPat.VarPattern v ->
             PVar v
 
         SynPat.ParenthesizedPattern (Node _ inner) ->
-            lowerPattern inner
+            lowerPattern env inner
 
         SynPat.AsPattern (Node _ inner) (Node _ aliasName) ->
-            PAs (lowerPattern inner) aliasName
+            PAs (lowerPattern env inner) aliasName
 
         SynPat.UnConsPattern (Node _ h) (Node _ t) ->
-            PCtor "::" [ lowerPattern h, lowerPattern t ]
+            PCtor "::" [ lowerPattern env h, lowerPattern env t ]
 
         SynPat.ListPattern items ->
-            List.foldr (\(Node _ p) acc -> PCtor "::" [ lowerPattern p, acc ]) (PCtor "[]" []) items
+            List.foldr (\(Node _ p) acc -> PCtor "::" [ lowerPattern env p, acc ]) (PCtor "[]" []) items
 
         SynPat.TuplePattern items ->
-            case List.map (Node.value >> lowerPattern) items of
+            case List.map (Node.value >> lowerPattern env) items of
                 [ a, b ] ->
                     PCtor "Pair" [ a, b ]
 
@@ -914,40 +739,30 @@ lowerPattern pat =
                     PCtor "Triple" [ a, b, c ]
 
                 _ ->
-                    PWild
+                    PCtor "$unsupported.tuple-pattern" []
 
         SynPat.NamedPattern qref subPats ->
-            if qref.name == "True" && List.isEmpty subPats then
-                PBool True
+            case Resolve.value env qref.moduleName qref.name of
+                "True" ->
+                    PBool True
 
-            else if qref.name == "False" && List.isEmpty subPats then
-                PBool False
+                "False" ->
+                    PBool False
 
-            else
-                PCtor qref.name (List.map (Node.value >> lowerPattern) subPats)
+                full ->
+                    PCtor full (List.map (Node.value >> lowerPattern env) subPats)
 
-        SynPat.RecordPattern _ ->
-            PWild
+        SynPat.RecordPattern names ->
+            PRecord (List.map (\(Node _ name) -> ( name, name )) names)
 
 
 patternBoundVars : Pattern -> Set String
-patternBoundVars pat =
-    case pat of
-        PVar x ->
-            Set.singleton x
-
-        PAs inner x ->
-            Set.insert x (patternBoundVars inner)
-
-        PCtor _ ps ->
-            List.foldl (\p acc -> Set.union (patternBoundVars p) acc) Set.empty ps
-
-        _ ->
-            Set.empty
+patternBoundVars =
+    Elm.patternVars
 
 
 lowerExpr : LowerEnv -> Node Expression -> ( Expr, LowerEnv )
-lowerExpr env (Node _ expr) =
+lowerExpr env ((Node _ expr) as source) =
     case expr of
         UnitExpr ->
             ( EUnit, env )
@@ -959,7 +774,7 @@ lowerExpr env (Node _ expr) =
             ( EInt n, env )
 
         Floatable _ ->
-            ( EInt 0, env )
+            ( EGlobal ("$unsupported.Float literal at " ++ env.owner ++ ":" ++ Resolve.position source), env )
 
         Literal s ->
             ( EString s, env )
@@ -1046,7 +861,7 @@ lowerExpr env (Node _ expr) =
                     ( a, env2 )
 
                 _ ->
-                    ( EUnit, env2 )
+                    ( EGlobal "$unsupported.tuple", env2 )
 
         IfBlock cNode tNode fNode ->
             let
@@ -1064,7 +879,7 @@ lowerExpr env (Node _ expr) =
         LambdaExpression lam ->
             let
                 ( params, wrappers, locals2 ) =
-                    lowerArgPatterns lam.args env.locals
+                    lowerArgPatterns env lam.args env.locals
 
                 ( body, env2 ) =
                     lowerExpr { env | locals = locals2 } lam.expression
@@ -1082,46 +897,25 @@ lowerExpr env (Node _ expr) =
                 ( arms, env2 ) =
                     List.foldl
                         (\( Node _ pat, rhsNode ) ( accArms, eAcc ) ->
-                            case unwrapPat pat of
-                                SynPat.RecordPattern fieldNodes ->
-                                    let
-                                        fieldNames =
-                                            List.map Node.value fieldNodes
+                            let
+                                lp =
+                                    lowerPattern eAcc pat
 
-                                        tmp =
-                                            "$rec"
+                                loc2 =
+                                    Set.union (patternBoundVars lp) eAcc.locals
 
-                                        loc2 =
-                                            List.foldl Set.insert (Set.insert tmp eAcc.locals) fieldNames
-
-                                        ( rhs, eAcc2 ) =
-                                            lowerExpr { eAcc | locals = loc2 } rhsNode
-
-                                        wrapped =
-                                            List.foldr (\f a -> ELet f (EAccess (EVar tmp) f) a) rhs fieldNames
-                                    in
-                                    ( accArms ++ [ ( PVar tmp, wrapped ) ], { eAcc2 | locals = eAcc.locals } )
-
-                                other ->
-                                    let
-                                        lp =
-                                            lowerPattern other
-
-                                        loc2 =
-                                            Set.union (patternBoundVars lp) eAcc.locals
-
-                                        ( rhs, eAcc2 ) =
-                                            lowerExpr { eAcc | locals = loc2 } rhsNode
-                                    in
-                                    ( accArms ++ [ ( lp, rhs ) ], { eAcc2 | locals = eAcc.locals } )
+                                ( rhs, eAcc2 ) =
+                                    lowerExpr { eAcc | locals = loc2 } rhsNode
+                            in
+                            ( ( lp, rhs ) :: accArms, { eAcc2 | locals = eAcc.locals } )
                         )
                         ( [], env1 )
                         cb.cases
             in
-            ( ECase scrut arms, env2 )
+            ( ECase scrut (List.reverse arms), env2 )
 
         LetExpression lb ->
-            lowerLetDecls env lb.declarations lb.expression
+            lowerLet env lb.declarations lb.expression
 
         OperatorApplication op _ lNode rNode ->
             let
@@ -1145,23 +939,12 @@ lowerExpr env (Node _ expr) =
                     in
                     case Node.value headNode of
                         FunctionOrValue modParts name ->
-                            case resolveCtor env1 modParts name of
+                            case Resolve.constructor env1 modParts name of
                                 Just ( cName, arity ) ->
                                     ( applyCtor cName arity args, env1 )
 
                                 Nothing ->
-                                    if isModBy modParts name && List.length args == 2 then
-                                        ( EPrim PModBy args, env1 )
-
-                                    else if isStrLength modParts name && List.length args == 1 then
-                                        ( EPrim PStrLen args, env1 )
-
-                                    else
-                                        let
-                                            headExpr =
-                                                lowerName env1 modParts name
-                                        in
-                                        ( List.foldl (\a f -> EApp f a) headExpr args, env1 )
+                                    ( List.foldl (\a f -> EApp f a) (lowerName env1 modParts name) args, env1 )
 
                         _ ->
                             let
@@ -1171,127 +954,181 @@ lowerExpr env (Node _ expr) =
                             ( List.foldl (\a f -> EApp f a) headExpr args, env2 )
 
         GLSLExpression _ ->
-            ( EUnit, env )
+            ( EGlobal ("$unsupported.GLSL at " ++ env.owner ++ ":" ++ Resolve.position source), env )
 
 
-lowerLetDecls : LowerEnv -> List (Node LetDeclaration) -> Node Expression -> ( Expr, LowerEnv )
-lowerLetDecls env decls bodyNode =
-    case decls of
-        [] ->
-            lowerExpr env bodyNode
+type alias Local =
+    { pattern : Pattern, params : List String, body : Expr, position : String, signature : Maybe Sort }
 
-        (Node _ decl) :: rest ->
+
+{-| All let names are in scope in every RHS. Order strict bindings by
+dependency, lifting recursive function groups with one shared environment.
+The source position is stable when a claim is lowered a second time.
+-}
+lowerLet : LowerEnv -> List (Node LetDeclaration) -> Node Expression -> ( Expr, LowerEnv )
+lowerLet env decls bodyNode =
+    let
+        bound (Node _ decl) =
             case decl of
-                LetDestructuring (Node _ pat) rhsNode ->
+                LetDestructuring (Node _ pat) _ ->
+                    Elm.patternVars (lowerPattern env pat)
+
+                LetFunction fn ->
+                    Set.singleton (Node.value (Node.value fn.declaration).name)
+
+        names =
+            List.foldl (bound >> Set.union) Set.empty decls
+
+        scoped =
+            { env | locals = Set.union names env.locals }
+
+        lower ((Node _ decl) as node) ( rev, acc ) =
+            case decl of
+                LetDestructuring (Node _ pat) rhs ->
                     let
-                        ( rhs, env1 ) =
-                            lowerExpr env rhsNode
+                        ( value, next ) =
+                            lowerExpr acc rhs
                     in
-                    case unwrapPat pat of
-                        SynPat.VarPattern v ->
-                            let
-                                ( restExpr, env2 ) =
-                                    lowerLetDecls { env1 | locals = Set.insert v env1.locals } rest bodyNode
-                            in
-                            ( ELet v rhs restExpr, { env2 | locals = env.locals } )
-
-                        SynPat.RecordPattern fieldNodes ->
-                            let
-                                tmp =
-                                    "$rec" ++ String.fromInt env1.counter
-
-                                fieldNames =
-                                    List.map Node.value fieldNodes
-
-                                loc2 =
-                                    List.foldl Set.insert (Set.insert tmp env1.locals) fieldNames
-
-                                ( restExpr, env2 ) =
-                                    lowerLetDecls { env1 | locals = loc2, counter = env1.counter + 1 } rest bodyNode
-
-                                wrapped =
-                                    List.foldr (\f acc -> ELet f (EAccess (EVar tmp) f) acc) restExpr fieldNames
-                            in
-                            ( ELet tmp rhs wrapped, { env2 | locals = env.locals } )
-
-                        other ->
-                            let
-                                lp =
-                                    lowerPattern other
-
-                                loc2 =
-                                    Set.union (patternBoundVars lp) env1.locals
-
-                                ( restExpr, env2 ) =
-                                    lowerLetDecls { env1 | locals = loc2 } rest bodyNode
-                            in
-                            ( ECase rhs [ ( lp, restExpr ) ], { env2 | locals = env.locals } )
+                    ( Local (lowerPattern env pat) [] value (Resolve.position node) Nothing :: rev, next )
 
                 LetFunction fn ->
                     let
                         impl =
                             Node.value fn.declaration
 
-                        fname =
-                            Node.value impl.name
+                        ( params, wrappers, locals ) =
+                            lowerArgPatterns acc impl.arguments acc.locals
 
-                        ( params, wrappers, paramLocals ) =
-                            lowerArgPatterns impl.arguments (Set.insert fname env.locals)
+                        ( value, next ) =
+                            lowerExpr { acc | locals = locals } impl.expression
 
-                        ( fnBody, env1 ) =
-                            lowerExpr { env | locals = paramLocals } impl.expression
-
-                        wrappedBody =
-                            List.foldr (\w acc -> w acc) fnBody wrappers
-
-                        isSelfRec =
-                            Set.member fname (Elm.freeVars wrappedBody)
+                        wrapped =
+                            List.foldr (\transform result -> transform result) value wrappers
                     in
-                    if isSelfRec then
-                        -- Lambda-lift recursive local helper into top-level FuncDecl
-                        let
-                            captured =
-                                Set.diff (Elm.freeVars wrappedBody) (Set.fromList (fname :: params))
-                                    |> Set.filter (\v -> Set.member v env.locals)
-                                    |> Set.toList
+                    ( Local (PVar (Node.value impl.name)) params wrapped (Resolve.position impl.name) (Resolve.signature acc fn) :: rev
+                    , { next | locals = acc.locals }
+                    )
 
-                            liftedName =
-                                env.modName ++ ".$let_" ++ fname ++ "_" ++ String.fromInt env1.counter
+        ( bindings, afterRhs ) =
+            List.foldl lower ( [], scoped ) decls
 
-                            callSelf =
-                                List.foldl (\c acc -> EApp acc (EVar c)) (EVar liftedName) captured
+        ( body, afterBody ) =
+            lowerExpr afterRhs bodyNode
 
-                            liftedBody =
-                                Elm.subst fname callSelf wrappedBody
+        deps binding =
+            Set.diff (Elm.freeVars binding.body) (Set.fromList binding.params)
 
-                            liftedDecl =
-                                { name = liftedName
-                                , params = captured ++ params
-                                , body = liftedBody
-                                , isTotal = False
-                                }
+        wrap binding expr =
+            case binding.pattern of
+                PVar name ->
+                    ELet name binding.signature (List.foldr ELam binding.body binding.params) expr
 
-                            env2 =
-                                { env1
-                                    | locals = Set.insert fname env.locals
-                                    , lifted = liftedDecl :: env1.lifted
-                                    , counter = env1.counter + 1
-                                }
+                pattern ->
+                    ECase binding.body [ ( pattern, expr ) ]
 
-                            ( restExpr, env3 ) =
-                                lowerLetDecls env2 rest bodyNode
-                        in
-                        ( ELet fname callSelf restExpr, { env3 | locals = env.locals } )
+        order pending ordered lifted =
+            case pending of
+                [] ->
+                    ( List.foldr wrap body (List.reverse ordered), { afterBody | locals = env.locals, lifted = lifted } )
+
+                _ ->
+                    let
+                        left =
+                            List.foldl (.pattern >> Elm.patternVars >> Set.union) Set.empty pending
+
+                        ready binding =
+                            Set.isEmpty (Set.intersect left (deps binding))
+
+                        ( layer, rest ) =
+                            List.partition ready pending
+                    in
+                    if not (List.isEmpty layer) then
+                        order rest (List.reverse layer ++ ordered) lifted
 
                     else
                         let
-                            rhs =
-                                List.foldr ELam wrappedBody params
+                            functions =
+                                List.filterMap
+                                    (\binding ->
+                                        case binding.pattern of
+                                            PVar name ->
+                                                if List.isEmpty binding.params then
+                                                    Nothing
 
-                            ( restExpr, env2 ) =
-                                lowerLetDecls { env1 | locals = Set.insert fname env.locals } rest bodyNode
+                                                else
+                                                    Just ( name, binding )
+
+                                            _ ->
+                                                Nothing
+                                    )
+                                    pending
+
+                            -- A recursive group can have strict consumers that
+                            -- must run after its closures have been introduced.
+                            -- Only lift functions closed over the group and
+                            -- previously ordered bindings.
+                            closedGroup candidates =
+                                let
+                                    namesInGroup =
+                                        Set.fromList (List.map Tuple.first candidates)
+
+                                    blocked =
+                                        Set.diff left namesInGroup
+
+                                    selected =
+                                        List.filter (\( _, fn ) -> Set.isEmpty (Set.intersect blocked (deps fn))) candidates
+                                in
+                                if List.length selected == List.length candidates then
+                                    selected
+
+                                else
+                                    closedGroup selected
+
+                            funcs =
+                                closedGroup functions
+
+                            groupNames =
+                                Set.fromList (List.map Tuple.first funcs)
+
+                            consumers =
+                                List.filter (\fn -> Set.isEmpty (Set.intersect groupNames (Elm.patternVars fn.pattern))) pending
+
+                            captured =
+                                List.foldl (Tuple.second >> deps >> Set.union) Set.empty funcs
+                                    |> Set.intersect scoped.locals
+                                    |> (\set -> Set.diff set left)
+                                    |> Set.toList
+
+                            liftedName name binding =
+                                env.owner ++ ".$let_" ++ name ++ "_" ++ binding.position
+
+                            replace ( name, binding ) =
+                                ( name, List.foldl (\c f -> EApp f (EVar c)) (EGlobal (liftedName name binding)) captured )
+
+                            replacements =
+                                List.map replace funcs
+
+                            lift ( name, binding ) =
+                                { name = liftedName name binding
+                                , params = captured ++ binding.params
+                                , body = Elm.substMany replacements binding.body
+                                , isTotal = False
+                                }
+
+                            closure ( _, binding ) ( name, reference ) =
+                                Local (PVar name) [] reference binding.position binding.signature
                         in
-                        ( ELet fname rhs restExpr, { env2 | locals = env.locals } )
+                        if List.isEmpty funcs then
+                            ( EGlobal ("$unsupported.recursive let value in " ++ env.owner), env )
+
+                        else
+                            order consumers (List.map2 closure funcs replacements ++ ordered) (List.map lift funcs ++ lifted)
+    in
+    if Set.size names /= List.sum (List.map (bound >> Set.size) decls) then
+        ( EGlobal ("$duplicate.let binding in " ++ env.owner), env )
+
+    else
+        order (List.reverse bindings) [] afterBody.lifted
 
 
 lowerSetters : LowerEnv -> List (Node Syn.RecordSetter) -> ( List ( String, Expr ), LowerEnv )
@@ -1302,10 +1139,11 @@ lowerSetters env setters =
                 ( v, eAcc2 ) =
                     lowerExpr eAcc vNode
             in
-            ( acc ++ [ ( k, v ) ], eAcc2 )
+            ( ( k, v ) :: acc, eAcc2 )
         )
         ( [], env )
         setters
+        |> Tuple.mapFirst List.reverse
 
 
 lowerExprList : LowerEnv -> List (Node Expression) -> ( List Expr, LowerEnv )
@@ -1316,56 +1154,11 @@ lowerExprList env nodes =
                 ( e, eAcc2 ) =
                     lowerExpr eAcc n
             in
-            ( acc ++ [ e ], eAcc2 )
+            ( e :: acc, eAcc2 )
         )
         ( [], env )
         nodes
-
-
-resolveModPrefix : LowerEnv -> List String -> String
-resolveModPrefix env modParts =
-    let
-        joined =
-            String.join "." modParts
-    in
-    Dict.get joined env.aliases |> Maybe.withDefault joined
-
-
-resolveCtor : LowerEnv -> List String -> String -> Maybe ( String, Int )
-resolveCtor env modParts name =
-    if String.isEmpty name then
-        Nothing
-
-    else
-        let
-            firstChar =
-                String.uncons name |> Maybe.map Tuple.first |> Maybe.withDefault 'a'
-        in
-        if Char.isUpper firstChar then
-            let
-                resolvedMod =
-                    if List.isEmpty modParts then
-                        env.modName
-
-                    else
-                        resolveModPrefix env modParts
-
-                recordKey =
-                    resolvedMod ++ "." ++ name
-            in
-            if Dict.member recordKey env.index.recordAliases then
-                Nothing
-
-            else
-                case Dict.get name env.index.ctorArity of
-                    Just arity ->
-                        Just ( name, arity )
-
-                    Nothing ->
-                        Nothing
-
-        else
-            Nothing
+        |> Tuple.mapFirst List.reverse
 
 
 applyCtor : String -> Int -> List Expr -> Expr
@@ -1386,14 +1179,13 @@ applyCtor name arity args =
 
     else if given < arity then
         let
-            missing =
-                List.range 0 (arity - given - 1)
-                    |> List.map (\i -> "$c" ++ String.fromInt i)
+            params =
+                List.range 0 (arity - 1) |> List.map (\i -> "$c" ++ String.fromInt i)
 
-            fullArgs =
-                args ++ List.map EVar missing
+            ctor =
+                List.foldr ELam (ECtor name (List.map EVar params)) params
         in
-        List.foldr ELam (ECtor name fullArgs) missing
+        List.foldl (\a f -> EApp f a) ctor args
 
     else
         let
@@ -1408,50 +1200,16 @@ applyCtor name arity args =
 
 lowerName : LowerEnv -> List String -> String -> Expr
 lowerName env modParts name =
-    if List.isEmpty modParts then
-        if Set.member name env.locals then
-            EVar name
-
-        else if name == "True" then
-            EBool True
-
-        else if name == "False" then
-            EBool False
-
-        else
-            case resolveCtor env [] name of
-                Just ( cName, arity ) ->
-                    applyCtor cName arity []
-
-                Nothing ->
-                    case Dict.get name env.exposedFuncs of
-                        Just full ->
-                            EVar full
-
-                        Nothing ->
-                            EVar name
+    if List.isEmpty modParts && (Set.member name env.locals || Dict.member name env.substitutions) then
+        Dict.get name env.substitutions |> Maybe.withDefault (EVar name)
 
     else
-        let
-            resolvedMod =
-                resolveModPrefix env modParts
-        in
-        case resolveCtor env modParts name of
-            Just ( cName, arity ) ->
-                applyCtor cName arity []
+        case Resolve.constructor env modParts name of
+            Just ( ctor, arity ) ->
+                applyCtor ctor arity []
 
             Nothing ->
-                EVar (resolvedMod ++ "." ++ name)
-
-
-isModBy : List String -> String -> Bool
-isModBy modParts name =
-    name == "modBy" && (List.isEmpty modParts || modParts == [ "Basics" ])
-
-
-isStrLength : List String -> String -> Bool
-isStrLength modParts name =
-    name == "length" && modParts == [ "String" ]
+                EGlobal (Resolve.value env modParts name)
 
 
 lowerBinOp : String -> Expr -> Expr -> Expr
@@ -1464,10 +1222,10 @@ lowerBinOp op l r =
             EApp l r
 
         ">>" ->
-            ELam "$x" (EApp r (EApp l (EVar "$x")))
+            ELet "$l" Nothing l (ELet "$r" Nothing r (ELam "$x" (EApp (EVar "$r") (EApp (EVar "$l") (EVar "$x")))))
 
         "<<" ->
-            ELam "$x" (EApp l (EApp r (EVar "$x")))
+            ELet "$l" Nothing l (ELet "$r" Nothing r (ELam "$x" (EApp (EVar "$l") (EApp (EVar "$r") (EVar "$x")))))
 
         "::" ->
             ECtor "::" [ l, r ]
@@ -1512,7 +1270,7 @@ lowerBinOp op l r =
             EPrim POr [ l, r ]
 
         _ ->
-            EApp (EApp (EVar op) l) r
+            EApp (EApp (EGlobal ("$unsupported." ++ op)) l) r
 
 
 lowerPrefixOp : String -> Expr
@@ -1534,39 +1292,25 @@ extractProofDecls modName env file =
                         impl =
                             Node.value fn.declaration
 
-                        paramNames =
-                            List.indexedMap
-                                (\i (Node _ p) ->
-                                    case unwrapPat p of
-                                        SynPat.VarPattern v ->
-                                            v
+                        owner =
+                            modName ++ "." ++ Node.value impl.name
 
-                                        _ ->
-                                            "$p" ++ String.fromInt i
-                                )
-                                impl.arguments
+                        scheme =
+                            Dict.get owner env.program.signatures |> Maybe.withDefault (Generic "_")
 
-                        ( argTypes, retIsProof ) =
-                            case fn.signature of
-                                Just (Node _ sig) ->
-                                    extractSignatureInfo env (Node.value sig.typeAnnotation)
+                        ( params, _, _ ) =
+                            lowerArgPatterns env impl.arguments Set.empty
 
-                                Nothing ->
-                                    ( [], bodyLooksLikeProof env (Node.value impl.expression) )
-
-                        paramTypes =
-                            List.map2 Tuple.pair paramNames argTypes
-                                |> List.filterMap (\( p, mt ) -> Maybe.map (\t -> ( p, t )) mt)
-                                |> Dict.fromList
+                        types =
+                            List.map2 Tuple.pair params (Typing.arguments scheme) |> Dict.fromList
                     in
-                    if retIsProof then
+                    if Typing.result scheme == Typing.atom "Proof.Proof" then
                         Just
                             { modName = modName
-                            , env = env
+                            , env = parameterEnv { env | owner = owner, bindings = types } params impl.arguments
                             , func = fn
-                            , paramNames = paramNames
-                            , paramTypes = paramTypes
-                            , isProofReturn = True
+                            , paramNames = params
+                            , paramTypes = types
                             }
 
                     else
@@ -1578,74 +1322,28 @@ extractProofDecls modName env file =
         file.declarations
 
 
-extractSignatureInfo : LowerEnv -> TypeAnnotation -> ( List (Maybe String), Bool )
-extractSignatureInfo env ann =
+{-| A destructured argument remains ONE quantified value. Each bound
+component is a projection of that value, including nested record patterns.
+The typed declaration check requires irrefutable argument patterns.
+-}
+parameterEnv : LowerEnv -> List String -> List (Node SynPat.Pattern) -> LowerEnv
+parameterEnv env names patterns =
     let
-        go a acc =
-            case a of
-                FunctionTypeAnnotation (Node _ arg) (Node _ rest) ->
-                    go rest (resolveAnnType env arg :: acc)
+        project ( name, raw ) acc =
+            case lowerPattern env (Node.value raw) of
+                PVar _ ->
+                    acc
 
-                Typed (Node _ ( _, "Proof" )) [] ->
-                    ( List.reverse acc, True )
+                PWild ->
+                    acc
 
-                _ ->
-                    ( List.reverse acc, False )
+                pat ->
+                    Set.foldl (\x -> Dict.insert x (ECase (EVar name) [ ( pat, EVar x ) ])) acc (Elm.patternVars pat)
     in
-    go ann []
-
-
-resolveAnnType : LowerEnv -> TypeAnnotation -> Maybe String
-resolveAnnType env ann =
-    case ann of
-        Typed (Node _ ( modParts, name )) _ ->
-            if List.isEmpty modParts then
-                case Dict.get name env.exposedTypes of
-                    Just full ->
-                        Just full
-
-                    Nothing ->
-                        Dict.get name env.index.typeNames
-
-            else
-                Just (resolveModPrefix env modParts ++ "." ++ name)
-
-        _ ->
-            Nothing
-
-
-bodyLooksLikeProof : LowerEnv -> Expression -> Bool
-bodyLooksLikeProof env expr =
-    case unwrapExpr expr of
-        Application ((Node _ (FunctionOrValue modParts name)) :: _) ->
-            isProofHead env modParts name
-
-        CaseExpression _ ->
-            True
-
-        _ ->
-            False
-
-
-isProofHead : LowerEnv -> List String -> String -> Bool
-isProofHead env modParts name =
-    let
-        inProofMod =
-            if List.isEmpty modParts then
-                True
-
-            else
-                resolveModPrefix env modParts == "Proof"
-    in
-    inProofMod
-        && List.member name
-            [ "claim"
-            , "when"
-            , "assume"
-            , "requires"
-            , "terminatesBy"
-            , "trivial"
-            ]
+    { env
+        | locals = Set.union env.locals (Set.fromList names)
+        , substitutions = List.foldl project env.substitutions (List.map2 Tuple.pair names patterns)
+    }
 
 
 unwrapExpr : Expression -> Expression
@@ -1662,276 +1360,368 @@ unwrapExpr expr =
 -- PASS 1: MEASURED TERMINATION (`terminatesBy`)
 
 
-processMeasures : { requireSpec : Bool } -> Program -> List RawProofDecl -> ( Program, List ProofResult )
-processMeasures _ initProg decls =
-    List.foldl
-        (\decl ( pAcc, resAcc ) ->
-            let
-                impl =
-                    Node.value decl.func.declaration
-
-                declName =
-                    Node.value impl.name
-            in
-            case matchProofCall decl.env "terminatesBy" (Node.value impl.expression) of
-                Just [ callNode, measureNode ] ->
-                    let
-                        envWithParams =
-                            { decl | env = setLocals (Set.fromList decl.paramNames) decl.env }.env
-
-                        ( callExpr, _ ) =
-                            lowerExpr envWithParams callNode
-
-                        ( rawMeasure, _ ) =
-                            lowerExpr envWithParams measureNode
-
-                        ( headExpr, callArgs ) =
-                            unrollApp callExpr
-                    in
-                    case headExpr of
-                        EVar targetFuncName ->
-                            case Dict.get targetFuncName pAcc.funcs of
-                                Nothing ->
-                                    ( pAcc
-                                    , resAcc
-                                        ++ [ failResult decl.modName declName "measure" targetFuncName ("Unknown function: " ++ targetFuncName) ]
-                                    )
-
-                                Just targetFunc ->
-                                    let
-                                        -- Re-index measure expression onto targetFunc.params
-                                        paramPairs =
-                                            List.map2
-                                                (\arg pName ->
-                                                    case arg of
-                                                        EVar v ->
-                                                            Just ( v, EVar pName )
-
-                                                        _ ->
-                                                            Nothing
-                                                )
-                                                callArgs
-                                                targetFunc.params
-                                                |> List.filterMap identity
-
-                                        measureExpr =
-                                            Elm.substMany paramPairs rawMeasure
-                                    in
-                                    case Spec.measureObligations pAcc targetFuncName measureExpr of
-                                        Nothing ->
-                                            ( pAcc
-                                            , resAcc
-                                                ++ [ failResult decl.modName
-                                                        declName
-                                                        "measure"
-                                                        targetFuncName
-                                                        ("Cannot certify termination measure for " ++ targetFuncName ++ " (check for mutual recursion, self-reference in measure, or partial self-call)")
-                                                   ]
-                                            )
-
-                                        Just obligations ->
-                                            case proveMeasureObligations pAcc obligations of
-                                                Err msg ->
-                                                    ( pAcc
-                                                    , resAcc
-                                                        ++ [ failResult decl.modName declName "measure" (targetFuncName ++ " by " ++ Elm.exprToString measureExpr) msg ]
-                                                    )
-
-                                                Ok ( thms, totalNodes, totalSpecSteps ) ->
-                                                    case Spec.admitMeasured pAcc targetFuncName measureExpr thms of
-                                                        Nothing ->
-                                                            ( pAcc
-                                                            , resAcc
-                                                                ++ [ failResult decl.modName declName "measure" targetFuncName "Spec.admitMeasured rejected measure theorems" ]
-                                                            )
-
-                                                        Just nextProg ->
-                                                            ( nextProg
-                                                            , resAcc
-                                                                ++ [ { moduleName = decl.modName
-                                                                     , name = declName
-                                                                     , kind = "measure"
-                                                                     , goal = targetFuncName ++ " terminatesBy " ++ Elm.exprToString measureExpr
-                                                                     , passed = True
-                                                                     , specVerified = True
-                                                                     , certificate = Nothing
-                                                                     , nodeCount = totalNodes
-                                                                     , specStepCount = totalSpecSteps
-                                                                     , message = "Certified total via Spec.admitMeasured (" ++ String.fromInt (List.length obligations) ++ " call obligation(s))"
-                                                                     }
-                                                                   ]
-                                                            )
-
-                        _ ->
-                            ( pAcc
-                            , resAcc
-                                ++ [ failResult decl.modName declName "measure" "" "terminatesBy first argument must be a function call" ]
-                            )
-
-                _ ->
-                    ( pAcc, resAcc )
-        )
-        ( initProg, [] )
-        decls
+type alias Evidence =
+    { result : ProofResult, cert : Certificate, theorem : Theorem, origins : Origins }
 
 
-proveMeasureObligations : Program -> List Formula -> Result String ( List Theorem, Int, Int )
-proveMeasureObligations prog obligations =
+verifyObligation : Options -> Program -> String -> String -> String -> Formula -> (() -> Result ProofError Draft) -> Result String Evidence
+verifyObligation opts prog modName name kind goal make =
     let
-        go remaining accThms nodesAcc specAcc =
-            case remaining of
-                [] ->
-                    Ok ( List.reverse accThms, nodesAcc, specAcc )
+        candidate =
+            case opts.mode of
+                Generate ->
+                    make () |> Result.mapError errorToString
 
-                goal :: rest ->
-                    let
-                        ctx =
-                            { prog = prog
-                            , lemmas = Dict.empty
-                            , hyps = []
-                            , paramTypes = Dict.empty
-                            , selfName = ""
-                            , selfParams = []
-                            , ihVar = Nothing
-                            , ihFormula = Nothing
-                            }
-                    in
-                    case runGoalProof prog goal (proveFormulaAuto 2 ctx goal) of
-                        Err err ->
-                            Err ("Failed termination obligation: " ++ Spec.formulaToString goal ++ " (" ++ errorToString err ++ ")")
+                Replay entries ->
+                    Dict.get (modName ++ "." ++ name) entries
+                        |> Maybe.map (\cert -> Draft cert Dict.empty)
+                        |> Result.fromMaybe "Missing certificate for source obligation"
 
-                        Ok cert ->
-                            if not (Check.accept prog goal cert) then
-                                Err ("Check.accept rejected measure certificate for: " ++ Spec.formulaToString goal)
-
-                            else
-                                case Check.expandToSpec prog cert of
-                                    Nothing ->
-                                        Err ("expandToSpec failed for measure obligation: " ++ Spec.formulaToString goal)
-
-                                    Just specSteps ->
-                                        case Spec.replaySteps prog specSteps of
-                                            Nothing ->
-                                                Err ("Spec.replaySteps rejected measure obligation: " ++ Spec.formulaToString goal)
-
-                                            Just thm ->
-                                                if List.isEmpty (Spec.assumptionsOf thm) && Spec.conclusionOf thm == goal then
-                                                    go rest (thm :: accThms) (nodesAcc + List.length cert.nodes) (specAcc + List.length specSteps)
-
-                                                else
-                                                    Err ("Spec.Theorem mismatch on measure obligation: " ++ Spec.formulaToString goal)
-    in
-    go obligations [] 0 0
-
-
-
--- PASS 2: THEOREM PROOFS
-
-
-processTheorems : { requireSpec : Bool } -> Program -> List RawProofDecl -> ( List ProofResult, Dict String VerifiedLemma )
-processTheorems opts prog decls =
-    List.foldl
-        (\decl ( resAcc, lemAcc ) ->
+        verified origins cert steps theorem =
             let
-                impl =
-                    Node.value decl.func.declaration
-
-                declName =
-                    Node.value impl.name
-
-                bodyExpr =
-                    Node.value impl.expression
+                checked =
+                    opts.requireSpec || kind == "measure"
             in
-            if isMeasureOrRequires decl.env bodyExpr then
-                ( resAcc, lemAcc )
+            { result =
+                { moduleName = modName
+                , name = name
+                , kind = kind
+                , goal = Spec.formulaToString goal
+                , passed = True
+                , specVerified = checked
+                , certificate = Just cert
+                , nodeCount = List.length cert.nodes
+                , specStepCount =
+                    if checked then
+                        List.length steps
 
-            else
+                    else
+                        0
+                , message =
+                    if checked then
+                        "Verified by Check.accept + Spec.replaySteps"
+
+                    else
+                        "Verified by Check.accept"
+                }
+            , cert = cert
+            , origins = origins
+            , theorem = theorem
+            }
+    in
+    candidate
+        |> Result.andThen
+            (\draft ->
                 let
-                    envWithParams =
-                        setLocals (Set.fromList decl.paramNames) decl.env
-
-                    fullLemmaName =
-                        decl.modName ++ "." ++ declName
+                    cert =
+                        draft.certificate
                 in
-                case extractTopGoal envWithParams decl.paramNames bodyExpr of
-                    Err msg ->
-                        ( resAcc ++ [ failResult decl.modName declName "theorem" "" msg ], lemAcc )
+                if cert.goal /= goal then
+                    Err "Certificate goal differs from source obligation"
 
-                    Ok ( innerGoal, fullGoal ) ->
-                        let
-                            ctx =
-                                { prog = prog
-                                , lemmas = lemAcc
-                                , hyps = []
-                                , paramTypes = decl.paramTypes
-                                , selfName = declName
-                                , selfParams = decl.paramNames
-                                , ihVar = Nothing
-                                , ihFormula = Nothing
-                                }
-                        in
-                        case buildTopTheorem opts ctx envWithParams decl.paramNames innerGoal fullGoal bodyExpr of
-                            Err err ->
-                                ( resAcc
-                                    ++ [ failResult decl.modName
-                                            declName
-                                            "theorem"
-                                            (Spec.formulaToString fullGoal)
-                                            (errorToString err)
-                                       ]
-                                , lemAcc
-                                )
+                else if not (Check.accept prog goal cert) then
+                    Err "Check.accept rejected certificate"
 
-                            Ok ( cert, specOk, specCount ) ->
-                                let
-                                    lemma =
-                                        { name = fullLemmaName
-                                        , formula = fullGoal
-                                        , certificate = cert
-                                        }
-
-                                    lemAcc2 =
-                                        lemAcc
-                                            |> Dict.insert fullLemmaName lemma
-                                            |> Dict.insert declName lemma
-
-                                    res =
-                                        { moduleName = decl.modName
-                                        , name = declName
-                                        , kind = "theorem"
-                                        , goal = Spec.formulaToString fullGoal
-                                        , passed = True
-                                        , specVerified = specOk
-                                        , certificate = Just cert
-                                        , nodeCount = List.length cert.nodes
-                                        , specStepCount = specCount
-                                        , message =
-                                            if specOk then
-                                                "Verified by Check.accept + Spec.replaySteps"
+                else
+                    Check.expandToSpec prog cert
+                        |> Maybe.andThen
+                            (\steps ->
+                                Spec.replaySteps prog steps
+                                    |> Maybe.andThen
+                                        (\theorem ->
+                                            if Spec.closed goal theorem then
+                                                Just (verified draft.origins cert steps theorem)
 
                                             else
-                                                "Verified by Check.accept"
-                                        }
+                                                Nothing
+                                        )
+                            )
+                        |> Result.fromMaybe "Spec.replaySteps did not derive the closed source obligation"
+            )
+
+
+registration : String -> String -> String -> ProofResult
+registration modName name description =
+    { moduleName = modName
+    , name = name
+    , kind = "registration"
+    , goal = description
+    , passed = True
+    , specVerified = False
+    , certificate = Nothing
+    , nodeCount = 0
+    , specStepCount = 0
+    , message = "Registered without proof obligations"
+    }
+
+
+type alias Target =
+    { modName : String
+    , declName : String
+    , targetFunc : String
+    , paramNames : List String
+    , predicate : Expr
+    }
+
+
+{-| A declaration describes the entire domain of its target. Substituting
+a permutation is valid, dropping arguments or identifying two is not.
+-}
+extractTarget : String -> Program -> RawProofDecl -> Maybe (Result ProofResult Target)
+extractTarget combinator prog decl =
+    let
+        impl =
+            Node.value decl.func.declaration
+
+        name =
+            Node.value impl.name
+
+        env =
+            setLocals (Set.fromList decl.paramNames) decl.env
+
+        kind =
+            if combinator == "requires" then
+                "requires"
+
+            else
+                "measure"
+
+        fail error =
+            Err (failResult decl.modName name kind "" (combinator ++ ": " ++ error))
+
+        extract callNode predicateNode =
+            let
+                ( call, _ ) =
+                    lowerExpr env callNode
+
+                ( predicate, _ ) =
+                    lowerExpr env predicateNode
+
+                ( head, args ) =
+                    unrollApp call
+
+                local arg =
+                    case arg of
+                        EVar x ->
+                            Just x
+
+                        _ ->
+                            Nothing
+
+                names =
+                    List.filterMap local args
+            in
+            case head of
+                EGlobal target ->
+                    case Dict.get target prog.funcs of
+                        Nothing ->
+                            fail ("Unknown function " ++ target)
+
+                        Just func ->
+                            if List.isEmpty args || List.length func.params /= List.length args || List.length names /= List.length args || List.sort names /= List.sort decl.paramNames || Set.size (Set.fromList names) /= List.length names then
+                                fail "Expected a saturated call using each declaration parameter exactly once"
+
+                            else
+                                let
+                                    body =
+                                        Elm.substMany (List.map2 (\x y -> ( x, EVar y )) names func.params) predicate
+
+                                    expected =
+                                        if kind == "measure" then
+                                            Typing.int
+
+                                        else
+                                            Typing.bool
                                 in
-                                ( resAcc ++ [ res ], lemAcc2 )
-        )
-        ( [], Dict.empty )
-        decls
+                                case Typing.check prog (Spec.functionParams prog func) body expected of
+                                    Err msg ->
+                                        fail msg
+
+                                    Ok _ ->
+                                        Ok { modName = decl.modName, declName = name, targetFunc = target, paramNames = func.params, predicate = body }
+
+                _ ->
+                    fail "Expected a direct call to an app function"
+    in
+    matchProofCall env combinator (Node.value impl.expression)
+        |> Maybe.map
+            (\args ->
+                case args of
+                    [ a, b ] ->
+                        if combinator == "requires" then
+                            extract b a
+
+                        else
+                            extract a b
+
+                    _ ->
+                        fail "Expected exactly two arguments"
+            )
+
+
+processMeasures : Options -> Program -> List RawProofDecl -> ( Program, List ProofResult )
+processMeasures opts initial decls =
+    let
+        targets =
+            List.filterMap (extractTarget "terminatesBy" initial) decls
+
+        pass prog pending reversed =
+            let
+                attempt target ( current, deferred, acc ) =
+                    case target of
+                        Err failure ->
+                            ( current, deferred, failure :: acc )
+
+                        Ok spec ->
+                            case verifyMeasure opts current spec of
+                                Ok ( admitted, rows ) ->
+                                    ( computeTotalityFixedPoint admitted, deferred, List.foldl (::) acc rows )
+
+                                Err failure ->
+                                    ( current, ( target, failure ) :: deferred, acc )
+
+                ( next, retry, out ) =
+                    List.foldl attempt ( prog, [], reversed ) pending
+            in
+            if List.isEmpty retry || List.length retry == List.length pending then
+                ( next, List.reverse out ++ List.reverse (List.map Tuple.second retry) )
+
+            else
+                pass next (List.reverse (List.map Tuple.first retry)) out
+    in
+    pass initial targets []
+
+
+verifyMeasure : Options -> Program -> Target -> Result ProofResult ( Program, List ProofResult )
+verifyMeasure opts prog spec =
+    let
+        description =
+            spec.targetFunc ++ " terminatesBy " ++ Elm.exprToString spec.predicate
+
+        fail msg =
+            failResult spec.modName spec.declName "measure" description msg
+
+        ctx =
+            emptyCtx prog
+
+        prove count i goal =
+            let
+                name =
+                    if count == 1 then
+                        spec.declName
+
+                    else
+                        spec.declName ++ "#" ++ String.fromInt (i + 1)
+            in
+            verifyObligation opts
+                prog
+                spec.modName
+                name
+                "measure"
+                goal
+                (\() -> runGoalProof prog goal (proveFormulaAuto 2 ctx goal))
+                |> Result.mapError (\msg -> fail ("Failed termination obligation " ++ Spec.formulaToString goal ++ " (" ++ msg ++ ")"))
+
+        collect item acc =
+            Result.map2 (::) item acc
+    in
+    case Spec.measureObligations prog spec.targetFunc spec.predicate of
+        Nothing ->
+            Err (fail "Cannot certify termination. Check all dependencies, the measure, and recursive call sites.")
+
+        Just goals ->
+            List.indexedMap (prove (List.length goals)) goals
+                |> List.foldr collect (Ok [])
+                |> Result.andThen
+                    (\evidence ->
+                        case Spec.admitMeasured prog spec.targetFunc spec.predicate (List.map .theorem evidence) of
+                            Nothing ->
+                                Err (fail "Spec.admitMeasured rejected measure theorems")
+
+                            Just next ->
+                                if List.isEmpty evidence then
+                                    Ok ( next, [ registration spec.modName spec.declName description ] )
+
+                                else
+                                    Ok ( next, List.map .result evidence )
+                    )
+
+
+processTheorems : Options -> Program -> List RawProofDecl -> ( List ProofResult, Dict String VerifiedLemma )
+processTheorems opts prog decls =
+    let
+        verify decl ( acc, lemmas ) =
+            let
+                impl =
+                    Node.value decl.func.declaration
+
+                name =
+                    Node.value impl.name
+
+                body =
+                    Node.value impl.expression
+
+                env =
+                    setLocals (Set.fromList decl.paramNames) decl.env
+
+                fullName =
+                    decl.env.owner
+
+                ctx =
+                    { prog = prog
+                    , lemmas = lemmas
+                    , hyps = []
+                    , paramTypes = decl.paramTypes
+                    , selfName = fullName
+                    , selfParams = decl.paramNames
+                    , recursive = []
+                    , decided = Set.empty
+                    , witnessBudget = 4096
+                    }
+
+                failed goal msg =
+                    ( failResult decl.modName name "theorem" goal msg :: acc, lemmas )
+            in
+            if isMeasureOrRequires env body then
+                ( acc, lemmas )
+
+            else
+                case extractTopGoal env decl.paramNames body of
+                    Err msg ->
+                        failed "" msg
+
+                    Ok ( inner, goal ) ->
+                        case
+                            verifyObligation opts
+                                prog
+                                decl.modName
+                                name
+                                "theorem"
+                                goal
+                                (\() -> buildTopTheorem ctx env decl.paramNames inner goal body)
+                        of
+                            Err msg ->
+                                failed (Spec.formulaToString goal) msg
+
+                            Ok proof ->
+                                ( proof.result :: acc
+                                , Dict.insert fullName { name = fullName, formula = goal, certificate = proof.cert, origins = proof.origins } lemmas
+                                )
+    in
+    List.foldl verify ( [], Dict.empty ) decls |> Tuple.mapFirst List.reverse
 
 
 isMeasureOrRequires : LowerEnv -> Expression -> Bool
 isMeasureOrRequires env expr =
-    case matchProofCall env "terminatesBy" expr of
-        Just _ ->
+    case proofCall env expr of
+        Just ( "terminatesBy", _ ) ->
             True
 
-        Nothing ->
-            case matchProofCall env "requires" expr of
-                Just _ ->
-                    True
+        Just ( "requires", _ ) ->
+            True
 
-                Nothing ->
-                    False
+        _ ->
+            False
 
 
 extractTopGoal : LowerEnv -> List String -> Expression -> Result String ( Formula, Formula )
@@ -1941,7 +1731,7 @@ extractTopGoal env params expr =
             (\inner ->
                 let
                     full =
-                        List.foldr FForAll inner params
+                        Spec.bindAll env.program env.bindings params inner
                 in
                 ( inner, full )
             )
@@ -1952,140 +1742,245 @@ extractProofFormula env rawExpr =
     let
         expr =
             unwrapExpr rawExpr
+
+        branch node =
+            extractProofFormula env (Node.value node)
     in
-    case matchProofCall env "claim" expr of
-        Just [ propNode, _ ] ->
-            lowerProp env propNode
+    case expr of
+        CaseExpression cb ->
+            extractCaseGoal env cb
+
+        IfBlock condition yes no ->
+            let
+                test =
+                    Tuple.first (lowerExpr env condition)
+            in
+            Result.map2 (\p q -> FAnd (FImplies (FEq test (EBool True)) p) (FImplies (FEq test (EBool False)) q))
+                (branch yes)
+                (branch no)
 
         _ ->
-            case matchProofCall env "when" expr of
-                Just [ condNode, innerNode ] ->
-                    let
-                        ( condExpr, _ ) =
-                            lowerExpr env condNode
-                    in
-                    extractProofFormula env (Node.value innerNode)
-                        |> Result.map (\inner -> FImplies (FEq condExpr (EBool True)) inner)
+            case proofCall env expr of
+                Just ( "claim", [ prop, _ ] ) ->
+                    lowerProp env prop
+
+                Just ( "when", [ cond, inner ] ) ->
+                    branch inner |> Result.map (FImplies (FEq (Tuple.first (lowerExpr env cond)) (EBool True)))
+
+                Just ( "assume", [ prop, inner ] ) ->
+                    Result.map2 FImplies (lowerProp env prop) (branch inner)
+
+                Just ( "trivial", [] ) ->
+                    Ok FTrue
 
                 _ ->
-                    case matchProofCall env "assume" expr of
-                        Just [ propNode, innerNode ] ->
-                            Result.map2 FImplies
-                                (lowerProp env propNode)
-                                (extractProofFormula env (Node.value innerNode))
+                    Err "Expected claim, when, assume, trivial, if or case"
+
+
+type alias Arm =
+    { ctor : CtorDecl
+    , vars : List String
+    , value : Expr
+    , env : LowerEnv
+    , proof : Expression
+    }
+
+
+type alias Branches =
+    { scrut : Expr, sort : Sort, arms : List Arm }
+
+
+{-| Compile a _single_ decision table shared by goal extraction and
+elaboration. Only flat, disjoint constructor patterns plus an optional final
+catch-all are supported in proofs. Every source arm must be consumed.
+-}
+proofBranches : LowerEnv -> Syn.CaseBlock -> Result String Branches
+proofBranches env cb =
+    let
+        scrut =
+            Tuple.first (lowerExpr env cb.expression)
+
+        slot p =
+            case p of
+                PVar _ ->
+                    True
+
+                PWild ->
+                    True
+
+                _ ->
+                    False
+
+        makeArm sort ctor pats catchAll rhs =
+            let
+                field i p =
+                    case p of
+                        PVar x ->
+                            x
 
                         _ ->
-                            case expr of
-                                CaseExpression cb ->
-                                    extractCaseGoal env cb
+                            "$field_" ++ Resolve.position rhs ++ "_" ++ String.fromInt i
+
+                names =
+                    List.indexedMap field pats
+
+                value =
+                    case ctor.name of
+                        "True" ->
+                            EBool True
+
+                        "False" ->
+                            EBool False
+
+                        _ ->
+                            ECtor ctor.name (List.map EVar names)
+
+                bound =
+                    case catchAll of
+                        Nothing ->
+                            env.substitutions
+
+                        Just x ->
+                            Dict.insert x value env.substitutions
+
+                replacements =
+                    case scrut of
+                        EVar x ->
+                            Dict.insert x value bound
+
+                        _ ->
+                            bound
+            in
+            if not (List.all slot pats) || List.length names /= ctor.arity then
+                Err "Nested or malformed constructor patterns in proof cases are unsupported"
+
+            else if List.length names /= Set.size (Set.fromList names) || List.any (\x -> Set.member x env.locals) names then
+                Err "Duplicate or shadowing case binding"
+
+            else
+                Typing.judge env.program [ env.bindings ] [ ( value, sort ) ]
+                    |> Result.map
+                        (\bindings ->
+                            Arm ctor
+                                names
+                                value
+                                { env | locals = Set.union env.locals (Set.fromList names), substitutions = replacements, bindings = bindings }
+                                (Node.value rhs)
+                        )
+
+        build sort decl =
+            let
+                choose remaining acc source =
+                    let
+                        explicit name pats rhs rest =
+                            case List.partition (\ctor -> ctor.name == name) remaining of
+                                ( [ ctor ], others ) ->
+                                    makeArm sort ctor pats Nothing rhs
+                                        |> Result.andThen (\arm -> choose others (Dict.insert name arm acc) rest)
 
                                 _ ->
-                                    Err "Proof body must be built from claim, when, assume, or case"
+                                    Err ("Unknown or redundant proof case " ++ name)
+
+                        fallback binding rhs rest =
+                            if not (List.isEmpty rest) || List.isEmpty remaining then
+                                Err "Redundant proof case or misplaced catch-all"
+
+                            else
+                                List.foldl
+                                    (\ctor accResult ->
+                                        Result.map2 (Dict.insert ctor.name)
+                                            (makeArm sort ctor (List.repeat ctor.arity PWild) binding rhs)
+                                            accResult
+                                    )
+                                    (Ok acc)
+                                    remaining
+                    in
+                    case source of
+                        [] ->
+                            if List.isEmpty remaining then
+                                Ok acc
+
+                            else
+                                Err "Missing proof case"
+
+                        ( Node _ raw, rhs ) :: rest ->
+                            case lowerPattern env raw of
+                                PBool b ->
+                                    explicit
+                                        (if b then
+                                            "True"
+
+                                         else
+                                            "False"
+                                        )
+                                        []
+                                        rhs
+                                        rest
+
+                                PCtor name pats ->
+                                    explicit name pats rhs rest
+
+                                PWild ->
+                                    fallback Nothing rhs rest
+
+                                PVar x ->
+                                    fallback (Just x) rhs rest
+
+                                _ ->
+                                    Err "Unsupported proof pattern"
+            in
+            choose decl.ctors Dict.empty cb.cases
+                |> Result.map (\arms -> Branches scrut sort (List.filterMap (\ctor -> Dict.get ctor.name arms) decl.ctors))
+    in
+    Typing.infer env.program env.bindings scrut
+        |> Result.andThen
+            (\sort ->
+                Dict.get (Typing.typeName sort) env.program.types
+                    |> Result.fromMaybe ("Unknown proof case type " ++ Typing.describe sort)
+                    |> Result.andThen (build sort)
+            )
 
 
 extractCaseGoal : LowerEnv -> Syn.CaseBlock -> Result String Formula
 extractCaseGoal env cb =
     let
-        ( scrutExpr, _ ) =
-            lowerExpr env cb.expression
-    in
-    case scrutExpr of
-        EVar scrutVar ->
-            let
-                branchGoalsResult =
-                    List.foldr
-                        (\( Node _ pat, rhsNode ) acc ->
-                            let
-                                lp =
-                                    lowerPattern pat
+        extract arm rest =
+            Result.map2 (\g tail -> ( arm.value, g ) :: tail) (extractProofFormula arm.env arm.proof) rest
 
-                                ( patExpr, patVars ) =
-                                    lowerPatternToExpr lp
-
-                                env2 =
-                                    setLocals (Set.union env.locals (Set.fromList patVars)) env
-                            in
-                            Result.map2
-                                (\g rest -> ( patExpr, g ) :: rest)
-                                (extractProofFormula env2 (Node.value rhsNode))
-                                acc
-                        )
-                        (Ok [])
-                        cb.cases
-            in
-            branchGoalsResult
-                |> Result.andThen
-                    (\branches ->
-                        case branches of
-                            [] ->
-                                Err "Empty case expression in proof"
-
-                            [ ( patExpr, g ) ] ->
-                                Ok (abstractExprInFormula scrutVar patExpr g)
-
-                            ( pat1, g1 ) :: rest ->
-                                let
-                                    inferred =
-                                        antiUnifyBranchGoals scrutVar pat1 g1 rest
-                                in
-                                Ok inferred
-                    )
-
-        _ ->
-            case cb.cases of
-                ( _, rhsNode ) :: _ ->
-                    extractProofFormula env (Node.value rhsNode)
-
+        validate scrut branches =
+            case branches of
                 [] ->
                     Err "Empty case expression in proof"
 
+                ( value, first ) :: rest ->
+                    let
+                        general =
+                            case scrut of
+                                EVar v ->
+                                    antiUnifyBranchGoals v value first rest
 
-lowerPatternToExpr : Pattern -> ( Expr, List String )
-lowerPatternToExpr pat =
-    case pat of
-        PWild ->
-            ( EVar "_w", [ "_w" ] )
+                                _ ->
+                                    first
 
-        PVar x ->
-            ( EVar x, [ x ] )
+                        matches ( actual, written ) =
+                            case scrut of
+                                EVar v ->
+                                    Spec.substFormula v actual general == written
 
-        PInt n ->
-            ( EInt n, [] )
+                                _ ->
+                                    written == general
+                    in
+                    if List.all matches branches then
+                        Ok general
 
-        PBool b ->
-            ( EBool b, [] )
-
-        PString s ->
-            ( EString s, [] )
-
-        PChar c ->
-            ( EChar c, [] )
-
-        PUnit ->
-            ( EUnit, [] )
-
-        PAs inner x ->
-            let
-                ( e, vs ) =
-                    lowerPatternToExpr inner
-            in
-            ( e, x :: vs )
-
-        PCtor c ps ->
-            let
-                ( es, vs ) =
-                    List.foldr
-                        (\p ( ea, va ) ->
-                            let
-                                ( e1, v1 ) =
-                                    lowerPatternToExpr p
-                            in
-                            ( e1 :: ea, v1 ++ va )
-                        )
-                        ( [], [] )
-                        ps
-            in
-            ( ECtor c es, vs )
+                    else
+                        Err "A written case claim or assumption differs from the specialization of the inferred goal"
+    in
+    proofBranches env cb
+        |> Result.andThen
+            (\branches ->
+                List.foldr extract (Ok []) branches.arms |> Result.andThen (validate branches.scrut)
+            )
 
 
 antiUnifyBranchGoals : String -> Expr -> Formula -> List ( Expr, Formula ) -> Formula
@@ -2229,6 +2124,9 @@ abstractExprInFormula v patExpr formula =
         FEq a b ->
             FEq (repExpr a) (repExpr b)
 
+        FReach _ _ ->
+            formula
+
         FEval a b ->
             FEval (repExpr a) (repExpr b)
 
@@ -2245,14 +2143,14 @@ abstractExprInFormula v patExpr formula =
             FImplies (abstractExprInFormula v patExpr p) (abstractExprInFormula v patExpr q)
 
         FForAll x p ->
-            if x == v then
+            if x.name == v then
                 formula
 
             else
                 FForAll x (abstractExprInFormula v patExpr p)
 
         FExists x p ->
-            if x == v then
+            if x.name == v then
                 formula
 
             else
@@ -2262,132 +2160,127 @@ abstractExprInFormula v patExpr formula =
 lowerProp : LowerEnv -> Node Expression -> Result String Formula
 lowerProp env (Node _ raw) =
     let
-        expr =
-            unwrapExpr raw
-    in
-    case matchProofCall env "equal" expr of
-        Just [ aNode, bNode ] ->
-            let
-                ( a, _ ) =
-                    lowerExpr env aNode
+        term node =
+            Tuple.first (lowerExpr env node)
 
-                ( b, _ ) =
-                    lowerExpr env bNode
-            in
-            Ok (FEq a b)
-
-        _ ->
-            case matchProofCall env "evaluates" expr of
-                Just [ aNode, bNode ] ->
-                    let
-                        ( a, _ ) =
-                            lowerExpr env aNode
-
-                        ( b, _ ) =
-                            lowerExpr env bNode
-                    in
-                    Ok (FEval a b)
+        quantifier ctor node =
+            case unwrapExpr (Node.value node) of
+                LambdaExpression lam ->
+                    lowerQuantifier env ctor lam
 
                 _ ->
-                    case matchProofCall env "true" expr of
-                        Just [] ->
-                            Ok FTrue
+                    Err "Quantifiers expect a lambda expression"
+    in
+    case proofCall env raw of
+        Just ( "equal", [ a, b ] ) ->
+            Ok (FEq (term a) (term b))
 
-                        _ ->
-                            case matchProofCall env "false" expr of
-                                Just [] ->
-                                    Ok FFalse
+        Just ( "evaluates", [ a, b ] ) ->
+            Ok (FEval (term a) (term b))
 
-                                _ ->
-                                    case matchProofCall env "not" expr of
-                                        Just [ pNode ] ->
-                                            Result.map FNot (lowerProp env pNode)
+        Just ( "true", [] ) ->
+            Ok FTrue
 
-                                        _ ->
-                                            case matchProofCall env "and" expr of
-                                                Just [ pNode, qNode ] ->
-                                                    Result.map2 FAnd (lowerProp env pNode) (lowerProp env qNode)
+        Just ( "false", [] ) ->
+            Ok FFalse
 
-                                                _ ->
-                                                    case matchProofCall env "or" expr of
-                                                        Just [ pNode, qNode ] ->
-                                                            Result.map2 FOr (lowerProp env pNode) (lowerProp env qNode)
+        Just ( "not", [ p ] ) ->
+            Result.map FNot (lowerProp env p)
 
-                                                        _ ->
-                                                            case matchProofCall env "implies" expr of
-                                                                Just [ pNode, qNode ] ->
-                                                                    Result.map2 FImplies (lowerProp env pNode) (lowerProp env qNode)
+        Just ( "and", [ p, q ] ) ->
+            Result.map2 FAnd (lowerProp env p) (lowerProp env q)
 
-                                                                _ ->
-                                                                    case matchProofCall env "forAll" expr of
-                                                                        Just [ lamNode ] ->
-                                                                            case unwrapExpr (Node.value lamNode) of
-                                                                                LambdaExpression lam ->
-                                                                                    lowerQuantifier env FForAll lam
+        Just ( "or", [ p, q ] ) ->
+            Result.map2 FOr (lowerProp env p) (lowerProp env q)
 
-                                                                                _ ->
-                                                                                    Err "forAll expects a lambda expression"
+        Just ( "implies", [ p, q ] ) ->
+            Result.map2 FImplies (lowerProp env p) (lowerProp env q)
 
-                                                                        _ ->
-                                                                            case matchProofCall env "exists" expr of
-                                                                                Just [ lamNode ] ->
-                                                                                    case unwrapExpr (Node.value lamNode) of
-                                                                                        LambdaExpression lam ->
-                                                                                            lowerQuantifier env FExists lam
+        Just ( "forAll", [ lam ] ) ->
+            quantifier FForAll lam
 
-                                                                                        _ ->
-                                                                                            Err "exists expects a lambda expression"
+        Just ( "exists", [ lam ] ) ->
+            quantifier FExists lam
 
-                                                                                _ ->
-                                                                                    Err "Expected a Proof.Prop combinator (equal, evaluates, true, false, not, and, or, implies, forAll, exists)"
+        _ ->
+            Err "Expected a Proof.Prop combinator (equal, evaluates, true, false, not, and, or, implies, forAll, exists)"
 
 
-lowerQuantifier : LowerEnv -> (String -> Formula -> Formula) -> Syn.Lambda -> Result String Formula
+lowerQuantifier : LowerEnv -> (Binder -> Formula -> Formula) -> Syn.Lambda -> Result String Formula
 lowerQuantifier env ctor lam =
     let
-        vars =
-            List.indexedMap
-                (\i (Node _ p) ->
-                    case unwrapPat p of
-                        SynPat.VarPattern v ->
-                            v
+        ( names, wrappers, locals ) =
+            lowerArgPatterns env lam.args env.locals
 
-                        _ ->
-                            "$q" ++ String.fromInt i
-                )
-                lam.args
-
-        env2 =
-            setLocals (Set.union env.locals (Set.fromList vars)) env
+        term =
+            Tuple.first (lowerExpr (setLocals locals env) lam.expression)
+                |> (\body -> List.foldr (\wrap -> wrap) body wrappers)
+                |> (\body -> List.foldr ELam body names)
     in
-    lowerProp env2 lam.expression
-        |> Result.map (\body -> List.foldr ctor body vars)
+    case names of
+        [ name ] ->
+            if Set.member name env.locals then
+                Err "Quantifiers require a fresh binding"
+
+            else
+                Typing.infer env.program env.bindings term
+                    |> Result.andThen
+                        (\scheme ->
+                            case Typing.arguments scheme of
+                                [ sort ] ->
+                                    lowerProp (parameterEnv { env | bindings = Dict.insert name sort env.bindings } names lam.args) lam.expression
+                                        |> Result.map (ctor (Binder name sort))
+
+                                _ ->
+                                    Err "Invalid quantifier body"
+                        )
+
+        _ ->
+            Err "Quantifiers require exactly one parameter"
+
+
+{-| Peel ordinary Elm application syntax once. Resolve the head in the
+lexical scope before assigning any special meaning to a combinator.
+-}
+proofCall : LowerEnv -> Expression -> Maybe ( String, List (Node Expression) )
+proofCall env raw =
+    let
+        collect expr args =
+            case unwrapExpr expr of
+                Application (head :: rest) ->
+                    collect (Node.value head) (rest ++ args)
+
+                OperatorApplication "<|" _ f arg ->
+                    collect (Node.value f) (arg :: args)
+
+                OperatorApplication "|>" _ arg f ->
+                    collect (Node.value f) (arg :: args)
+
+                FunctionOrValue modParts name ->
+                    if lowerName env modParts name == EGlobal ("Proof." ++ name) then
+                        Just ( name, args )
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+    in
+    collect raw []
 
 
 matchProofCall : LowerEnv -> String -> Expression -> Maybe (List (Node Expression))
 matchProofCall env expected raw =
-    case unwrapExpr raw of
-        FunctionOrValue modParts name ->
-            if name == expected && isProofQualifier env modParts then
-                Just []
-
-            else
-                Nothing
-
-        Application ((Node _ (FunctionOrValue modParts name)) :: args) ->
-            if name == expected && isProofQualifier env modParts then
+    case proofCall env raw of
+        Just ( name, args ) ->
+            if name == expected then
                 Just args
 
             else
                 Nothing
 
-        _ ->
+        Nothing ->
             Nothing
-
-
-isProofQualifier : LowerEnv -> List String -> Bool
-isProofQualifier env modParts =
-    List.isEmpty modParts || resolveModPrefix env modParts == "Proof"
 
 
 setLocals : Set String -> LowerEnv -> LowerEnv
@@ -2399,191 +2292,50 @@ setLocals locs env =
 -- PROOF ELABORATION -> CHECK.CERTIFICATE + SPEC.REPLAYSTEPS
 
 
-buildTopTheorem :
-    { requireSpec : Bool }
-    -> ProofCtx
-    -> LowerEnv
-    -> List String
-    -> Formula
-    -> Formula
-    -> Expression
-    -> Result ProofError ( Certificate, Bool, Int )
-buildTopTheorem opts ctx env params innerGoal fullGoal bodyExpr =
+buildTopTheorem : ProofCtx -> LowerEnv -> List String -> Formula -> Formula -> Expression -> Result ProofError Draft
+buildTopTheorem ctx env params innerGoal fullGoal bodyExpr =
+    runGoalProof ctx.prog
+        fullGoal
+        (\b ->
+            elaborateProofExpr ctx env innerGoal bodyExpr b
+                |> Result.andThen (\( i, next ) -> wrapForAlls ctx.paramTypes params i next)
+        )
+
+
+elaborateBoolCase : ProofCtx -> Formula -> Branches -> Builder -> Result ProofError ( Int, Builder )
+elaborateBoolCase ctx goal branches b =
     let
-        run b0 =
-            -- If body is a top-level `case x of ...` over a parameter, elaborate via NInduct/NBoolCases directly
-            case unwrapExpr bodyExpr of
-                CaseExpression cb ->
-                    elaborateTopCase ctx env params innerGoal cb b0
-
-                _ ->
-                    elaborateProofExpr ctx env innerGoal bodyExpr b0
-                        |> Result.andThen
-                            (\( innerIdx, b1 ) ->
-                                wrapForAlls params innerIdx b1
-                            )
-    in
-    case run (emptyBuilder ctx.prog) of
-        Err err ->
-            Err err
-
-        Ok ( _, finalB ) ->
+        prove arm acc =
             let
-                cert =
-                    { goal = fullGoal
-                    , nodes = List.reverse finalB.nodes
-                    }
+                test =
+                    FEq branches.scrut arm.value
             in
-            if not (Check.accept ctx.prog fullGoal cert) then
-                Err (Failure ("Internal check failure: Check.accept rejected certificate for " ++ Spec.formulaToString fullGoal))
-
-            else if opts.requireSpec then
-                case Check.expandToSpec ctx.prog cert of
-                    Nothing ->
-                        Err (Failure "Check.expandToSpec returned Nothing")
-
-                    Just specSteps ->
-                        case Spec.replaySteps ctx.prog specSteps of
-                            Nothing ->
-                                Err (Failure "Spec.replaySteps rejected expanded certificate")
-
-                            Just thm ->
-                                if List.isEmpty (Spec.assumptionsOf thm) && Spec.conclusionOf thm == fullGoal then
-                                    Ok ( cert, True, List.length specSteps )
-
-                                else
-                                    Err (Failure "Spec.replaySteps produced mismatched theorem")
-
-            else
-                Ok ( cert, False, 0 )
-
-
-elaborateTopCase :
-    ProofCtx
-    -> LowerEnv
-    -> List String
-    -> Formula
-    -> Syn.CaseBlock
-    -> Builder
-    -> Result ProofError ( Int, Builder )
-elaborateTopCase ctx env params innerGoal cb b0 =
-    let
-        ( scrutExpr, _ ) =
-            lowerExpr env cb.expression
-    in
-    case scrutExpr of
-        EVar scrutVar ->
-            let
-                otherParams =
-                    List.filter (\p -> p /= scrutVar) params
-            in
-            if Dict.get scrutVar ctx.paramTypes == Just "Bool" then
-                elaborateBoolCase ctx env scrutVar innerGoal cb.cases b0
-                    |> Result.andThen (\( idx, b1 ) -> wrapForAlls params idx b1)
-
-            else
-                let
-                    maybeTypeName =
-                        Dict.get scrutVar ctx.paramTypes
-                            |> Maybe.andThen (\t -> Maybe.map (\_ -> t) (Dict.get t ctx.prog.types))
-                            |> Maybe.withDefault ""
-                            |> (\t ->
-                                    if String.isEmpty t then
-                                        inferTypeFromCaseArms ctx.prog cb.cases
-
-                                    else
-                                        Just t
-                               )
-                in
-                case maybeTypeName of
-                    Nothing ->
-                        Err (Failure ("Cannot determine ADT type for case induction on `" ++ scrutVar ++ "`"))
-
-                    Just typeName ->
-                        elaborateAdtCase ctx env typeName scrutVar innerGoal cb.cases b0
-                            |> Result.andThen
-                                (\( forallScrutIdx, b1 ) ->
-                                    -- Reorder quantifiers to match `params` order
-                                    reorderForAlls ctx.prog scrutVar otherParams params innerGoal forallScrutIdx b1
-                                )
-
-        _ ->
-            elaborateInnerCase ctx env innerGoal cb b0
-                |> Result.andThen (\( idx, b1 ) -> wrapForAlls params idx b1)
-
-
-elaborateBoolCase :
-    ProofCtx
-    -> LowerEnv
-    -> String
-    -> Formula
-    -> Syn.Cases
-    -> Builder
-    -> Result ProofError ( Int, Builder )
-elaborateBoolCase ctx env scrutVar innerGoal cases b0 =
-    let
-        findArm targetBool =
-            List.filterMap
-                (\( Node _ pat, rhs ) ->
-                    case unwrapPat pat of
-                        SynPat.NamedPattern qref [] ->
-                            if (targetBool && qref.name == "True") || (not targetBool && qref.name == "False") then
-                                Just rhs
-
-                            else
-                                Nothing
-
-                        SynPat.AllPattern ->
-                            Just rhs
-
-                        _ ->
-                            Nothing
-                )
-                cases
-                |> List.head
-    in
-    case ( findArm True, findArm False ) of
-        ( Just trueRhs, Just falseRhs ) ->
-            let
-                eqT =
-                    FEq (EVar scrutVar) (EBool True)
-
-                eqF =
-                    FEq (EVar scrutVar) (EBool False)
-            in
-            emitChecked (NAssume eqT) b0
+            emitChecked (NAssume test) acc
                 |> Result.andThen
-                    (\( hT, b1 ) ->
+                    (\( i, next ) ->
                         let
-                            goalT =
-                                Spec.substFormula scrutVar (EBool True) innerGoal
-
-                            ctxT =
-                                { ctx | hyps = ( eqT, hT ) :: ctx.hyps }
+                            local =
+                                { ctx | hyps = ( test, i ) :: ctx.hyps }
                         in
-                        elaborateProofExpr ctxT env goalT (Node.value trueRhs) b1
-                            |> Result.andThen (\( gTIdx, b2 ) -> substVarBack scrutVar (EBool True) innerGoal hT gTIdx b2)
-                            |> Result.andThen
-                                (\( tIdx, b3 ) ->
-                                    emitChecked (NAssume eqF) b3
-                                        |> Result.andThen
-                                            (\( hF, b4 ) ->
-                                                let
-                                                    goalF =
-                                                        Spec.substFormula scrutVar (EBool False) innerGoal
+                        case branches.scrut of
+                            EVar x ->
+                                elaborateProofExpr local arm.env (Spec.substFormula x arm.value goal) arm.proof next
+                                    |> Result.andThen (\( j, out ) -> substVarBack x arm.value goal i j out)
 
-                                                    ctxF =
-                                                        { ctx | hyps = ( eqF, hF ) :: ctx.hyps }
-                                                in
-                                                elaborateProofExpr ctxF env goalF (Node.value falseRhs) b4
-                                                    |> Result.andThen (\( gFIdx, b5 ) -> substVarBack scrutVar (EBool False) innerGoal hF gFIdx b5)
-                                                    |> Result.andThen (\( fIdx, b6 ) -> emitChecked (NBoolCases (EVar scrutVar) tIdx fIdx) b6)
-                                            )
-                                )
+                            _ ->
+                                elaborateProofExpr local arm.env goal arm.proof next
+                    )
+    in
+    case branches.arms of
+        [ yes, no ] ->
+            prove yes b
+                |> Result.andThen
+                    (\( i, next ) ->
+                        prove no next |> Result.andThen (\( j, out ) -> emitChecked (NBoolCases branches.scrut i j) out)
                     )
 
         _ ->
-            Err (Failure "Bool case in proof must cover both True and False")
+            Err (Failure "Incomplete Bool case")
 
 
 substVarBack : String -> Expr -> Formula -> Int -> Int -> Builder -> Result ProofError ( Int, Builder )
@@ -2601,208 +2353,167 @@ substVarBack varName valExpr bodyGoal eqVarValIdx provedSubGoalIdx b0 =
                 )
 
 
-elaborateAdtCase :
-    ProofCtx
-    -> LowerEnv
-    -> String
-    -> String
-    -> Formula
-    -> Syn.Cases
-    -> Builder
-    -> Result ProofError ( Int, Builder )
-elaborateAdtCase ctx env typeName scrutVar innerGoal cases b0 =
-    case Dict.get typeName ctx.prog.types of
-        Nothing ->
-            Err (Failure ("Unknown ADT type for induction: " ++ typeName))
+inductionBinder : ProofCtx -> String -> String -> Formula -> Binder
+inductionBinder ctx name var body =
+    let
+        inferred =
+            Spec.checkFormula ctx.prog [ ctx.paramTypes ] body |> Result.withDefault Dict.empty
 
-        Just typeDecl ->
+        fallback =
+            case Dict.get name ctx.prog.types |> Maybe.andThen (.ctors >> List.head) of
+                Just ctor ->
+                    Dict.get ctor.name (Dict.union ctx.prog.constructors Typing.constructors)
+                        |> Maybe.map Typing.result
+                        |> Maybe.withDefault (Named name [])
+
+                Nothing ->
+                    Named name []
+
+        sort =
+            Dict.get var (Dict.union ctx.paramTypes inferred)
+                |> Maybe.andThen
+                    (\t ->
+                        if Typing.typeName t == name then
+                            Just t
+
+                        else
+                            Nothing
+                    )
+                |> Maybe.withDefault fallback
+    in
+    Binder var sort
+
+
+{-| Move dependent hypotheses inside the induction predicate. The IH of
+each recursive field then has its own argument vector and proof index.
+Specializing back at the scrutinee discharges the original hypotheses.
+-}
+elaborateAdtCase : ProofCtx -> Formula -> Branches -> Builder -> Result ProofError ( Int, Builder )
+elaborateAdtCase ctx goal branches initial =
+    let
+        variable =
+            case branches.scrut of
+                EVar x ->
+                    x
+
+                _ ->
+                    freshIdent (Set.union (Elm.freeVars branches.scrut) (Spec.formulaFreeVars goal)) "$scrut"
+
+        ( dependent, independent ) =
+            List.partition (\( h, _ ) -> Set.member variable (Spec.formulaFreeVars h)) ctx.hyps
+
+        conditions =
+            case branches.scrut of
+                EVar _ ->
+                    List.map Tuple.first dependent
+
+                _ ->
+                    [ FEq branches.scrut (EVar variable) ]
+
+        body =
+            List.foldr FImplies goal conditions
+
+        specialize arm call =
+            case call of
+                At args i ->
+                    At (List.map (Elm.subst variable arm.value) args) i
+
+                InContainer parent h ->
+                    InContainer parent (Spec.substFormula variable arm.value h)
+
+        assumeIH ( descent, h ) res =
             let
-                goCtors ctors ctorVarsAcc idxAcc bAcc =
-                    case ctors of
-                        [] ->
-                            emitChecked
-                                (NInduct typeName scrutVar innerGoal (List.reverse ctorVarsAcc) (List.reverse idxAcc))
-                                bAcc
+                call i =
+                    case descent of
+                        Spec.Direct child ->
+                            At (List.map (EVar >> Elm.subst variable (EVar child)) ctx.selfParams) i
 
-                        ctor :: rest ->
-                            case findCaseArmForCtor ctor cases of
-                                Nothing ->
-                                    Err (Failure ("Missing case branch for constructor `" ++ ctor.name ++ "`"))
-
-                                Just ( vars, rhsNode ) ->
-                                    let
-                                        patExpr =
-                                            ECtor ctor.name (List.map EVar vars)
-
-                                        branchGoal =
-                                            Spec.substFormula scrutVar patExpr innerGoal
-
-                                        recVars =
-                                            ctor.recFields
-                                                |> List.filterMap (\i -> listAt i vars)
-
-                                        -- Introduce induction hypotheses for recursive fields
-                                        ( ihHyps, b1 ) =
-                                            List.foldl
-                                                (\rv ( hAcc, ba ) ->
-                                                    let
-                                                        ihF =
-                                                            Spec.substFormula scrutVar (EVar rv) innerGoal
-                                                    in
-                                                    case emitChecked (NAssume ihF) ba of
-                                                        Ok ( ihIdx, ba2 ) ->
-                                                            ( ( ihF, ihIdx ) :: hAcc, ba2 )
-
-                                                        Err _ ->
-                                                            ( hAcc, ba )
-                                                )
-                                                ( [], bAcc )
-                                                recVars
-
-                                        ctxBranch =
-                                            { ctx
-                                                | hyps = ihHyps ++ ctx.hyps
-                                                , ihVar = List.head recVars
-                                                , ihFormula = List.head ihHyps |> Maybe.map Tuple.first
-                                            }
-
-                                        envBranch =
-                                            setLocals (Set.union env.locals (Set.fromList vars)) env
-                                    in
-                                    elaborateProofExpr ctxBranch envBranch branchGoal (Node.value rhsNode) b1
-                                        |> Result.andThen
-                                            (\( brIdx, b2 ) ->
-                                                goCtors rest (( ctor.name, vars ) :: ctorVarsAcc) (brIdx :: idxAcc) b2
-                                            )
+                        Spec.Guarded ->
+                            InContainer variable h
             in
-            goCtors typeDecl.ctors [] [] b0
+            res
+                |> Result.andThen
+                    (\( local, b ) ->
+                        emitChecked (NAssume h) b
+                            |> Result.map
+                                (\( i, next ) ->
+                                    ( { local
+                                        | hyps = ( h, i ) :: local.hyps
+                                        , recursive =
+                                            if List.member variable ctx.selfParams then
+                                                call i :: local.recursive
 
+                                            else
+                                                local.recursive
+                                      }
+                                    , next
+                                    )
+                                )
+                    )
 
-findCaseArmForCtor : CtorDecl -> Syn.Cases -> Maybe ( List String, Node Expression )
-findCaseArmForCtor ctor cases =
-    let
-        freshVars n =
-            List.range 0 (n - 1) |> List.map (\i -> "$f_" ++ ctor.name ++ "_" ++ String.fromInt i)
+        prove arm assumptions local b =
+            case assumptions of
+                [] ->
+                    elaborateProofExpr local arm.env (Spec.substFormula variable arm.value goal) arm.proof b
 
-        extractPatVar idx pat =
-            case unwrapPat pat of
-                SynPat.VarPattern v ->
-                    v
+                h :: rest ->
+                    let
+                        specialized =
+                            Spec.substFormula variable arm.value h
+                    in
+                    emitChecked (NAssume specialized) b
+                        |> Result.andThen
+                            (\( i, next ) ->
+                                extend local specialized i next |> Result.andThen (\( more, out ) -> prove arm rest more out)
+                            )
+                        |> Result.andThen (\( i, next ) -> emitChecked (NDischarge specialized i) next)
 
-                _ ->
-                    "$f_" ++ ctor.name ++ "_" ++ String.fromInt idx
+        reapply ( _, hypothesis ) result =
+            result |> Result.andThen (\( i, b ) -> emitChecked (NModusPonens i hypothesis) b)
+
+        go arms reversed b =
+            case arms of
+                [] ->
+                    let
+                        vars =
+                            List.map (\a -> ( a.ctor.name, a.vars )) branches.arms
+
+                        rule =
+                            NInduct (Typing.typeName branches.sort) (Binder variable branches.sort) body vars (List.reverse reversed)
+                    in
+                    emitChecked rule b
+                        |> Result.andThen (\( i, next ) -> emitChecked (NForAllElim branches.scrut i) next)
+                        |> Result.andThen
+                            (\( i, next ) ->
+                                case branches.scrut of
+                                    EVar _ ->
+                                        List.foldl reapply (Ok ( i, next )) dependent
+
+                                    _ ->
+                                        emitChecked (NRefl branches.scrut) next
+                                            |> Result.andThen (\( j, out ) -> emitChecked (NModusPonens i j) out)
+                            )
+
+                arm :: rest ->
+                    let
+                        children =
+                            Spec.inductionHypotheses ctx.prog (Binder variable branches.sort) body arm.ctor.name arm.vars
+
+                        start =
+                            { ctx | hyps = independent, paramTypes = arm.env.bindings, recursive = List.map (specialize arm) ctx.recursive }
+                    in
+                    List.foldl assumeIH (Ok ( start, b )) children
+                        |> Result.andThen (\( local, next ) -> prove arm conditions local next)
+                        |> Result.andThen (\( i, next ) -> go rest (i :: reversed) next)
     in
-    case cases of
-        [] ->
-            Nothing
-
-        ( Node _ rawPat, rhs ) :: rest ->
-            case unwrapPat rawPat of
-                SynPat.AllPattern ->
-                    Just ( freshVars ctor.arity, rhs )
-
-                SynPat.VarPattern _ ->
-                    Just ( freshVars ctor.arity, rhs )
-
-                SynPat.ListPattern [] ->
-                    if ctor.name == "[]" then
-                        Just ( [], rhs )
-
-                    else
-                        findCaseArmForCtor ctor rest
-
-                SynPat.UnConsPattern (Node _ h) (Node _ t) ->
-                    if ctor.name == "::" then
-                        Just ( [ extractPatVar 0 h, extractPatVar 1 t ], rhs )
-
-                    else
-                        findCaseArmForCtor ctor rest
-
-                SynPat.TuplePattern ps ->
-                    if (ctor.name == "Pair" && List.length ps == 2) || (ctor.name == "Triple" && List.length ps == 3) then
-                        Just ( List.indexedMap (\i (Node _ p) -> extractPatVar i p) ps, rhs )
-
-                    else
-                        findCaseArmForCtor ctor rest
-
-                SynPat.NamedPattern qref subPats ->
-                    if qref.name == ctor.name && List.length subPats == ctor.arity then
-                        Just ( List.indexedMap (\i (Node _ p) -> extractPatVar i p) subPats, rhs )
-
-                    else
-                        findCaseArmForCtor ctor rest
-
-                _ ->
-                    findCaseArmForCtor ctor rest
+    go branches.arms [] initial
 
 
-inferTypeFromCaseArms : Program -> Syn.Cases -> Maybe String
-inferTypeFromCaseArms prog cases =
-    let
-        armCtorName pat =
-            case unwrapPat pat of
-                SynPat.ListPattern [] ->
-                    Just "[]"
-
-                SynPat.UnConsPattern _ _ ->
-                    Just "::"
-
-                SynPat.NamedPattern qref _ ->
-                    Just qref.name
-
-                SynPat.TuplePattern ps ->
-                    if List.length ps == 2 then
-                        Just "Pair"
-
-                    else if List.length ps == 3 then
-                        Just "Triple"
-
-                    else
-                        Nothing
-
-                _ ->
-                    Nothing
-
-        ctorNames =
-            List.filterMap (\( Node _ p, _ ) -> armCtorName p) cases
-    in
-    Dict.toList prog.types
-        |> List.filterMap
-            (\( tName, tDecl ) ->
-                let
-                    names =
-                        List.map .name tDecl.ctors
-                in
-                if not (List.isEmpty ctorNames) && List.all (\c -> List.member c names) ctorNames then
-                    Just tName
-
-                else
-                    Nothing
-            )
-        |> List.head
-
-
-reorderForAlls :
-    Program
-    -> String
-    -> List String
-    -> List String
-    -> Formula
-    -> Int
-    -> Builder
-    -> Result ProofError ( Int, Builder )
-reorderForAlls _ scrutVar _ fullParams _ forallScrutIdx b0 =
-    -- Currently we have `∀scrutVar. innerGoal`. Eliminate `scrutVar` back to `EVar scrutVar`,
-    -- then introduce all `fullParams` in exact declaration order!
-    emitChecked (NForAllElim (EVar scrutVar) forallScrutIdx) b0
-        |> Result.andThen (\( bodyIdx, b1 ) -> wrapForAlls fullParams bodyIdx b1)
-
-
-wrapForAlls : List String -> Int -> Builder -> Result ProofError ( Int, Builder )
-wrapForAlls params idx b0 =
+wrapForAlls : Typing.Context -> List String -> Int -> Builder -> Result ProofError ( Int, Builder )
+wrapForAlls types params idx b0 =
     List.foldr
         (\p res ->
-            res |> Result.andThen (\( curIdx, bAcc ) -> emitChecked (NForAllIntro p curIdx) bAcc)
+            res |> Result.andThen (\( curIdx, bAcc ) -> emitChecked (NForAllIntro (Binder p (Dict.get p types |> Maybe.withDefault (Generic p))) curIdx) bAcc)
         )
         (Ok ( idx, b0 ))
         params
@@ -2813,209 +2524,85 @@ elaborateProofExpr ctx env goal rawExpr b0 =
     let
         expr =
             unwrapExpr rawExpr
-    in
-    case matchProofCall env "when" expr of
-        Just [ condNode, innerNode ] ->
-            let
-                ( condExpr, _ ) =
-                    lowerExpr env condNode
 
-                hypF =
-                    FEq condExpr (EBool True)
-            in
-            case goal of
+        implication written inner expected b =
+            case expected of
                 FImplies p q ->
-                    if p == hypF then
-                        emitChecked (NAssume p) b0
+                    if written /= p then
+                        Err (Failure "Written assumption differs from the required antecedent")
+
+                    else
+                        emitChecked (NAssume p) b
                             |> Result.andThen
-                                (\( hIdx, b1 ) ->
-                                    elaborateProofExpr { ctx | hyps = ( p, hIdx ) :: ctx.hyps } env q (Node.value innerNode) b1
-                                        |> Result.andThen (\( qIdx, b2 ) -> emitChecked (NDischarge p qIdx) b2)
+                                (\( i, next ) ->
+                                    extend ctx p i next |> Result.andThen (\( local, out ) -> elaborateProofExpr local env q (Node.value inner) out)
                                 )
-
-                    else
-                        Err (Failure "when condition does not match implication hypothesis")
+                            |> Result.andThen (\( i, next ) -> emitChecked (NDischarge p i) next)
 
                 _ ->
-                    Err (Failure "when used on non-implication goal")
+                    Err (Failure "Expected an implication goal")
 
-        _ ->
-            case matchProofCall env "assume" expr of
-                Just [ _, innerNode ] ->
-                    case goal of
-                        FImplies p q ->
-                            emitChecked (NAssume p) b0
-                                |> Result.andThen
-                                    (\( hIdx, b1 ) ->
-                                        elaborateProofExpr { ctx | hyps = ( p, hIdx ) :: ctx.hyps } env q (Node.value innerNode) b1
-                                            |> Result.andThen (\( qIdx, b2 ) -> emitChecked (NDischarge p qIdx) b2)
-                                    )
-
-                        _ ->
-                            Err (Failure "assume used on non-implication goal")
-
-                _ ->
-                    case matchProofCall env "claim" expr of
-                        Just [ _, stepsNode ] ->
-                            elaborateSteps ctx env goal (Node.value stepsNode) b0
-
-                        _ ->
-                            case matchProofCall env "trivial" expr of
-                                Just [] ->
-                                    proveFormulaAuto 2 ctx goal b0
-
-                                _ ->
-                                    case expr of
-                                        CaseExpression cb ->
-                                            elaborateInnerCase ctx env goal cb b0
-
-                                        _ ->
-                                            Err (Failure "Unsupported proof expression (expected claim, when, assume, trivial, or case)")
-
-
-elaborateInnerCase : ProofCtx -> LowerEnv -> Formula -> Syn.CaseBlock -> Builder -> Result ProofError ( Int, Builder )
-elaborateInnerCase ctx env goal cb b0 =
-    let
-        ( scrutExpr, _ ) =
-            lowerExpr env cb.expression
+        read =
+            lowerProp env >> Result.mapError Failure
     in
-    case scrutExpr of
-        EVar scrutVar ->
-            if Dict.get scrutVar ctx.paramTypes == Just "Bool" then
-                elaborateBoolCase ctx env scrutVar goal cb.cases b0
+    case expr of
+        CaseExpression cb ->
+            proofBranches env cb
+                |> Result.mapError Failure
+                |> Result.andThen
+                    (\branches ->
+                        if branches.sort == Typing.bool then
+                            elaborateBoolCase ctx goal branches b0
 
-            else
-                case
-                    Dict.get scrutVar ctx.paramTypes
-                        |> Maybe.andThen (\t -> Maybe.map (\_ -> t) (Dict.get t ctx.prog.types))
-                        |> (\m ->
-                                case m of
-                                    Just t ->
-                                        Just t
+                        else
+                            elaborateAdtCase ctx goal branches b0
+                    )
 
-                                    Nothing ->
-                                        inferTypeFromCaseArms ctx.prog cb.cases
-                           )
-                of
-                    Just typeName ->
-                        elaborateAdtCase ctx env typeName scrutVar goal cb.cases b0
-                            |> Result.andThen (\( fIdx, b1 ) -> emitChecked (NForAllElim (EVar scrutVar) fIdx) b1)
-
-                    Nothing ->
-                        Err (Failure ("Cannot infer ADT type for inner case on `" ++ scrutVar ++ "`"))
-
-        _ ->
-            -- Case split on a general total expression (e.g., `Elm.stepTotal prog expr` or `Check.replayReduce fuel prog next`)!
-            case inferTypeFromCaseArms ctx.prog cb.cases of
-                Nothing ->
-                    Err (Failure ("Cannot infer ADT type for inner case on `" ++ Elm.exprToString scrutExpr ++ "`"))
-
-                Just "Bool" ->
+        IfBlock cond yes no ->
+            case goal of
+                FAnd left right ->
                     let
-                        hT =
-                            FEq scrutExpr (EBool True)
-
-                        hF =
-                            FEq scrutExpr (EBool False)
+                        test =
+                            Tuple.first (lowerExpr env cond)
                     in
-                    case ( findBoolCaseArm True cb.cases, findBoolCaseArm False cb.cases ) of
-                        ( Just tNode, Just fNode ) ->
-                            emitChecked (NAssume hT) b0
-                                |> Result.andThen
-                                    (\( htIdx, b1 ) ->
-                                        elaborateProofExpr { ctx | hyps = ( hT, htIdx ) :: ctx.hyps } env goal (Node.value tNode) b1
-                                            |> Result.andThen
-                                                (\( tIdx, b2 ) ->
-                                                    emitChecked (NAssume hF) b2
-                                                        |> Result.andThen
-                                                            (\( hfIdx, b3 ) ->
-                                                                elaborateProofExpr { ctx | hyps = ( hF, hfIdx ) :: ctx.hyps } env goal (Node.value fNode) b3
-                                                                    |> Result.andThen (\( fIdx, b4 ) -> emitChecked (NBoolCases scrutExpr tIdx fIdx) b4)
-                                                            )
-                                                )
-                                    )
-
-                        _ ->
-                            Err (Failure "Bool case expression must cover both True and False")
-
-                Just typeName ->
-                    -- Prove `∀$sc. (scrutExpr == $sc) => goal` by `NInduct typeName "$sc"`, then instantiate at `scrutExpr` + `NRefl scrutExpr`!
-                    let
-                        scVar =
-                            freshIdent (Set.union (Elm.freeVars scrutExpr) (Spec.formulaFreeVars goal)) "$sc"
-
-                        eqHyp =
-                            FEq scrutExpr (EVar scVar)
-
-                        inductBody =
-                            FImplies eqHyp goal
-                    in
-                    case Dict.get typeName ctx.prog.types of
-                        Nothing ->
-                            Err (Failure ("Unknown ADT type: " ++ typeName))
-
-                        Just typeDecl ->
-                            let
-                                goCtors ctors cvAcc idxAcc bAcc =
-                                    case ctors of
-                                        [] ->
-                                            emitChecked
-                                                (NInduct typeName scVar inductBody (List.reverse cvAcc) (List.reverse idxAcc))
-                                                bAcc
-                                                |> Result.andThen (\( faIdx, b1 ) -> emitChecked (NForAllElim scrutExpr faIdx) b1)
-                                                |> Result.andThen
-                                                    (\( impIdx, b2 ) ->
-                                                        emitChecked (NRefl scrutExpr) b2
-                                                            |> Result.andThen (\( rIdx, b3 ) -> emitChecked (NModusPonens impIdx rIdx) b3)
-                                                    )
-
-                                        ctor :: rest ->
-                                            case findCaseArmForCtor ctor cb.cases of
-                                                Nothing ->
-                                                    Err (Failure ("Missing case branch for constructor `" ++ ctor.name ++ "`"))
-
-                                                Just ( vars, rhsNode ) ->
-                                                    let
-                                                        patExpr =
-                                                            ECtor ctor.name (List.map EVar vars)
-
-                                                        brHyp =
-                                                            FEq scrutExpr patExpr
-
-                                                        envBr =
-                                                            setLocals (Set.union env.locals (Set.fromList vars)) env
-                                                    in
-                                                    emitChecked (NAssume brHyp) bAcc
-                                                        |> Result.andThen
-                                                            (\( hIdx, b1 ) ->
-                                                                elaborateProofExpr { ctx | hyps = ( brHyp, hIdx ) :: ctx.hyps } envBr goal (Node.value rhsNode) b1
-                                                                    |> Result.andThen (\( gIdx, b2 ) -> emitChecked (NDischarge brHyp gIdx) b2)
-                                                                    |> Result.andThen (\( impIdx, b3 ) -> goCtors rest (( ctor.name, vars ) :: cvAcc) (impIdx :: idxAcc) b3)
-                                                            )
-                            in
-                            goCtors typeDecl.ctors [] [] b0
-
-
-findBoolCaseArm : Bool -> Syn.Cases -> Maybe (Node Expression)
-findBoolCaseArm target cases =
-    List.filterMap
-        (\( Node _ pat, rhs ) ->
-            case unwrapPat pat of
-                SynPat.NamedPattern qref [] ->
-                    if (target && qref.name == "True") || (not target && qref.name == "False") then
-                        Just rhs
-
-                    else
-                        Nothing
-
-                SynPat.AllPattern ->
-                    Just rhs
+                    implication (FEq test (EBool True)) yes left b0
+                        |> Result.andThen
+                            (\( i, next ) ->
+                                implication (FEq test (EBool False)) no right next
+                                    |> Result.andThen (\( j, out ) -> emitChecked (NAndIntro i j) out)
+                            )
 
                 _ ->
-                    Nothing
-        )
-        cases
-        |> List.head
+                    Err (Failure "Expected both conditional proof paths")
+
+        _ ->
+            case proofCall env expr of
+                Just ( "claim", [ prop, steps ] ) ->
+                    read prop
+                        |> Result.andThen
+                            (\written ->
+                                if written == goal then
+                                    elaborateSteps ctx env goal (Node.value steps) b0
+
+                                else
+                                    Err (Failure "Written claim differs from the required proposition")
+                            )
+
+                Just ( "when", [ cond, inner ] ) ->
+                    implication (FEq (Tuple.first (lowerExpr env cond)) (EBool True)) inner goal b0
+
+                Just ( "assume", [ prop, inner ] ) ->
+                    read prop |> Result.andThen (\written -> implication written inner goal b0)
+
+                Just ( "trivial", [] ) ->
+                    if goal == FTrue then
+                        emitChecked NTrueIntro b0
+
+                    else
+                        Err (Failure "trivial proves only True")
+
+                _ ->
+                    Err (Failure "Unsupported proof expression")
 
 
 
@@ -3024,177 +2611,163 @@ findBoolCaseArm target cases =
 
 elaborateSteps : ProofCtx -> LowerEnv -> Formula -> Expression -> Builder -> Result ProofError ( Int, Builder )
 elaborateSteps ctx env goal rawSteps b0 =
-    let
-        steps =
-            unwrapExpr rawSteps
-    in
-    case matchProofCall env "todo" steps of
-        Just [] ->
+    case proofCall env rawSteps of
+        Just ( "todo", [] ) ->
             Err (HoleError goal (List.map Tuple.first ctx.hyps))
 
-        _ ->
-            case matchProofCall env "refl" steps of
-                Just [] ->
-                    proveByCompute 300 ctx goal b0
+        Just ( "refl", [] ) ->
+            proveByCompute 300 ctx goal b0
+
+        Just ( "compute", [ fuelNode ] ) ->
+            case unwrapExpr (Node.value fuelNode) of
+                Integer n ->
+                    if Elm.validFuel n then
+                        proveBounded n goal b0
+
+                    else
+                        Err (Failure "compute fuel outside the supported range")
 
                 _ ->
-                    case matchProofCall env "compute" steps of
-                        Just [ fuelNode ] ->
-                            let
-                                ( fuelExpr, _ ) =
-                                    lowerExpr env fuelNode
+                    Err (Failure "compute expects a nonnegative integer literal")
 
-                                fuel =
-                                    case fuelExpr of
-                                        EInt n ->
-                                            n
+        Just ( "rewrite", [ proofRefNode, restNode ] ) ->
+            elaborateRewrite False ctx env goal proofRefNode restNode b0
 
-                                        _ ->
-                                            300
-                            in
-                            proveByCompute fuel ctx goal b0
+        Just ( "rewriteRev", [ proofRefNode, restNode ] ) ->
+            elaborateRewrite True ctx env goal proofRefNode restNode b0
 
-                        _ ->
-                            case matchProofCall env "rewrite" steps of
-                                Just [ proofRefNode, restNode ] ->
-                                    elaborateRewrite False ctx env goal proofRefNode restNode b0
+        Just ( "use", [ proofRefNode ] ) ->
+            elaborateUse ctx env goal proofRefNode b0
 
-                                _ ->
-                                    case matchProofCall env "rewriteRev" steps of
-                                        Just [ proofRefNode, restNode ] ->
-                                            elaborateRewrite True ctx env goal proofRefNode restNode b0
+        Just ( "split", [ lNode, rNode ] ) ->
+            case goal of
+                FAnd p q ->
+                    elaborateSteps ctx env p (Node.value lNode) b0
+                        |> Result.andThen
+                            (\( pIdx, b1 ) ->
+                                elaborateSteps ctx env q (Node.value rNode) b1
+                                    |> Result.andThen (\( qIdx, b2 ) -> emitChecked (NAndIntro pIdx qIdx) b2)
+                            )
 
-                                        _ ->
-                                            case matchProofCall env "use" steps of
-                                                Just [ proofRefNode ] ->
-                                                    elaborateUse ctx env goal proofRefNode b0
+                _ ->
+                    Err (Failure "split requires a conjunction (`and`) goal")
 
-                                                _ ->
-                                                    case matchProofCall env "split" steps of
-                                                        Just [ lNode, rNode ] ->
-                                                            case goal of
-                                                                FAnd p q ->
-                                                                    elaborateSteps ctx env p (Node.value lNode) b0
-                                                                        |> Result.andThen
-                                                                            (\( pIdx, b1 ) ->
-                                                                                elaborateSteps ctx env q (Node.value rNode) b1
-                                                                                    |> Result.andThen (\( qIdx, b2 ) -> emitChecked (NAndIntro pIdx qIdx) b2)
-                                                                            )
+        Just ( "left", [ sNode ] ) ->
+            case goal of
+                FOr p q ->
+                    elaborateSteps ctx env p (Node.value sNode) b0
+                        |> Result.andThen (\( pIdx, b1 ) -> emitChecked (NOrLeft q pIdx) b1)
 
-                                                                _ ->
-                                                                    Err (Failure "split requires a conjunction (`and`) goal")
+                _ ->
+                    Err (Failure "left requires a disjunction (`or`) goal")
 
-                                                        _ ->
-                                                            case matchProofCall env "left" steps of
-                                                                Just [ sNode ] ->
-                                                                    case goal of
-                                                                        FOr p q ->
-                                                                            elaborateSteps ctx env p (Node.value sNode) b0
-                                                                                |> Result.andThen (\( pIdx, b1 ) -> emitChecked (NOrLeft q pIdx) b1)
+        Just ( "right", [ sNode ] ) ->
+            case goal of
+                FOr p q ->
+                    elaborateSteps ctx env q (Node.value sNode) b0
+                        |> Result.andThen (\( qIdx, b1 ) -> emitChecked (NOrRight p qIdx) b1)
 
-                                                                        _ ->
-                                                                            Err (Failure "left requires a disjunction (`or`) goal")
+                _ ->
+                    Err (Failure "right requires a disjunction (`or`) goal")
 
-                                                                _ ->
-                                                                    case matchProofCall env "right" steps of
-                                                                        Just [ sNode ] ->
-                                                                            case goal of
-                                                                                FOr p q ->
-                                                                                    elaborateSteps ctx env q (Node.value sNode) b0
-                                                                                        |> Result.andThen (\( qIdx, b1 ) -> emitChecked (NOrRight p qIdx) b1)
+        Just ( "impossible", [] ) ->
+            emitContradiction ctx goal b0
 
-                                                                                _ ->
-                                                                                    Err (Failure "right requires a disjunction (`or`) goal")
+        Just ( "discriminate", [ proofRefNode ] ) ->
+            resolveEquality ctx env proofRefNode b0
+                |> Result.andThen
+                    (\( eqIdx, b1 ) ->
+                        emitChecked (NCtorDisj eqIdx) b1
+                            |> Result.andThen (\( fIdx, b2 ) -> emitChecked (NExFalso goal fIdx) b2)
+                    )
 
-                                                                        _ ->
-                                                                            case matchProofCall env "impossible" steps of
-                                                                                Just [] ->
-                                                                                    emitContradiction ctx goal b0
+        Just ( "inject", [ idxNode, proofRefNode, restNode ] ) ->
+            elaborateInject ctx env goal idxNode proofRefNode restNode b0
 
-                                                                                _ ->
-                                                                                    case matchProofCall env "discriminate" steps of
-                                                                                        Just [ proofRefNode ] ->
-                                                                                            resolveProofRef ctx env proofRefNode b0
-                                                                                                |> Result.andThen
-                                                                                                    (\( eqIdx, b1 ) ->
-                                                                                                        emitChecked (NCtorDisj eqIdx) b1
-                                                                                                            |> Result.andThen (\( fIdx, b2 ) -> emitChecked (NExFalso goal fIdx) b2)
-                                                                                                    )
+        Just ( "byCases", [ condNode, tNode, fNode ] ) ->
+            let
+                ( condExpr, _ ) =
+                    lowerExpr env condNode
+            in
+            elaborateByCases ctx env goal condExpr (Node.value tNode) (Node.value fNode) b0
 
-                                                                                        _ ->
-                                                                                            case matchProofCall env "inject" steps of
-                                                                                                Just [ idxNode, proofRefNode, restNode ] ->
-                                                                                                    let
-                                                                                                        fieldIdx =
-                                                                                                            case Tuple.first (lowerExpr env idxNode) of
-                                                                                                                EInt n ->
-                                                                                                                    n
+        Just ( "induct", [ varNode ] ) ->
+            case Tuple.first (lowerExpr env varNode) of
+                EVar vName ->
+                    proveByStructuralInduct 2 ctx vName goal b0
 
-                                                                                                                _ ->
-                                                                                                                    0
-                                                                                                    in
-                                                                                                    resolveProofRef ctx env proofRefNode b0
-                                                                                                        |> Result.andThen
-                                                                                                            (\( eqIdx, b1 ) ->
-                                                                                                                emitChecked (NCtorInj fieldIdx eqIdx) b1
-                                                                                                                    |> Result.andThen
-                                                                                                                        (\( injIdx, b2 ) ->
-                                                                                                                            let
-                                                                                                                                injF =
-                                                                                                                                    Array.get injIdx b2.facts
-                                                                                                                                        |> Maybe.map .conclusion
-                                                                                                                                        |> Maybe.withDefault FTrue
-                                                                                                                            in
-                                                                                                                            elaborateSteps { ctx | hyps = ( injF, injIdx ) :: ctx.hyps } env goal (Node.value restNode) b2
-                                                                                                                        )
-                                                                                                            )
+                _ ->
+                    Err (Failure "induct expects a variable parameter")
 
-                                                                                                _ ->
-                                                                                                    case matchProofCall env "byCases" steps of
-                                                                                                        Just [ condNode, tNode, fNode ] ->
-                                                                                                            let
-                                                                                                                ( condExpr, _ ) =
-                                                                                                                    lowerExpr env condNode
-                                                                                                            in
-                                                                                                            elaborateByCases ctx env goal condExpr (Node.value tNode) (Node.value fNode) b0
+        Just ( "natInduct", [ varNode, baseNode, stepNode ] ) ->
+            case Tuple.first (lowerExpr env varNode) of
+                EVar vName ->
+                    elaborateNatInduct ctx env goal vName (Node.value baseNode) (Node.value stepNode) b0
 
-                                                                                                        _ ->
-                                                                                                            case matchProofCall env "induct" steps of
-                                                                                                                Just [ varNode ] ->
-                                                                                                                    case Tuple.first (lowerExpr env varNode) of
-                                                                                                                        EVar vName ->
-                                                                                                                            proveByStructuralInduct 2 ctx vName goal b0
+                _ ->
+                    Err (Failure "natInduct expects an Int variable")
 
-                                                                                                                        _ ->
-                                                                                                                            Err (Failure "induct expects a variable parameter")
+        Just ( "omega", [] ) ->
+            emitOmega ctx goal b0
 
-                                                                                                                _ ->
-                                                                                                                    case matchProofCall env "natInduct" steps of
-                                                                                                                        Just [ varNode, baseNode, stepNode ] ->
-                                                                                                                            case Tuple.first (lowerExpr env varNode) of
-                                                                                                                                EVar vName ->
-                                                                                                                                    elaborateNatInduct ctx env goal vName (Node.value baseNode) (Node.value stepNode) b0
+        Just ( "simp", [ listNode ] ) ->
+            elaborateSimp ctx env goal (Node.value listNode) b0
 
-                                                                                                                                _ ->
-                                                                                                                                    Err (Failure "natInduct expects an Int variable")
+        Just ( "auto", [] ) ->
+            proveFormulaAuto 5 ctx goal b0
 
-                                                                                                                        _ ->
-                                                                                                                            case matchProofCall env "omega" steps of
-                                                                                                                                Just [] ->
-                                                                                                                                    emitOmega ctx goal b0
+        _ ->
+            Err (Failure "Unrecognized Proof.Steps tactic")
 
-                                                                                                                                _ ->
-                                                                                                                                    case matchProofCall env "simp" steps of
-                                                                                                                                        Just [ listNode ] ->
-                                                                                                                                            elaborateSimp ctx env goal (Node.value listNode) b0
 
-                                                                                                                                        _ ->
-                                                                                                                                            case matchProofCall env "auto" steps of
-                                                                                                                                                Just [] ->
-                                                                                                                                                    proveFormulaAuto 5 ctx goal b0
+elaborateInject : ProofCtx -> LowerEnv -> Formula -> Node Expression -> Node Expression -> Node Expression -> Builder -> Result ProofError ( Int, Builder )
+elaborateInject ctx env goal idxNode proofRef rest b =
+    case unwrapExpr (Node.value idxNode) of
+        Integer idx ->
+            resolveEquality ctx env proofRef b
+                |> Result.andThen (\( eq, next ) -> emitChecked (NCtorInj idx eq) next)
+                |> Result.andThen
+                    (\( i, next ) ->
+                        case Array.get i next.facts of
+                            Nothing ->
+                                Err (Failure "Missing injection result")
 
-                                                                                                                                                _ ->
-                                                                                                                                                    Err (Failure "Unrecognized Proof.Steps tactic")
+                            Just fact ->
+                                elaborateSteps { ctx | hyps = ( Spec.conclusionOf fact, i ) :: ctx.hyps } env goal (Node.value rest) next
+                    )
+
+        _ ->
+            Err (Failure "inject expects a nonnegative integer literal")
+
+
+proveBounded : Int -> Formula -> Builder -> Result ProofError ( Int, Builder )
+proveBounded fuel goal b =
+    case goal of
+        FTrue ->
+            emitChecked NTrueIntro b
+
+        FForAll x body ->
+            proveBounded fuel body b |> Result.andThen (\( i, next ) -> emitChecked (NForAllIntro x i) next)
+
+        FEval a z ->
+            emitEvalChain fuel a z b
+
+        FEq a z ->
+            let
+                ( left, l ) =
+                    reduceToNormal b.prog fuel a
+
+                ( right, r ) =
+                    reduceToNormal b.prog fuel z
+            in
+            if Elm.equivalent l r then
+                emitChecked (NCompute left right a z) b
+
+            else
+                Err (Failure "compute exhausted its explicit reduction budget")
+
+        _ ->
+            Err (Failure "compute requires an equality or evaluation goal")
 
 
 elaborateByCases : ProofCtx -> LowerEnv -> Formula -> Expr -> Expression -> Expression -> Builder -> Result ProofError ( Int, Builder )
@@ -3258,7 +2831,7 @@ elaborateNatInduct ctx env goal varName baseSteps stepSteps b0 =
                                     (\( hIH, b3 ) ->
                                         let
                                             ctxStep =
-                                                { ctx | hyps = ( bodyGoal, hIH ) :: ( nonNegHyp, hNN ) :: ctx.hyps }
+                                                { ctx | hyps = ( bodyGoal, hIH ) :: ( nonNegHyp, hNN ) :: ctx.hyps, recursive = [ At (List.map EVar ctx.selfParams) hIH ] }
                                         in
                                         elaborateSteps ctxStep env stepGoal stepSteps b3
                                             |> Result.andThen
@@ -3290,7 +2863,7 @@ elaborateNatInduct ctx env goal varName baseSteps stepSteps b0 =
 
 elaborateRewrite : Bool -> ProofCtx -> LowerEnv -> Formula -> Node Expression -> Node Expression -> Builder -> Result ProofError ( Int, Builder )
 elaborateRewrite reverse ctx env goal proofRefNode restNode b0 =
-    resolveProofRef ctx env proofRefNode b0
+    resolveEquality ctx env proofRefNode b0
         |> Result.andThen
             (\( rawEqIdx, b1 ) ->
                 let
@@ -3304,7 +2877,7 @@ elaborateRewrite reverse ctx env goal proofRefNode restNode b0 =
                 maybeFlip
                     |> Result.andThen
                         (\( eqIdx, b2 ) ->
-                            case Array.get eqIdx b2.facts |> Maybe.map .conclusion of
+                            case Array.get eqIdx b2.facts |> Maybe.map Spec.conclusionOf of
                                 Just (FEq lhs rhs) ->
                                     rewriteGoalWithEq eqIdx lhs rhs goal (\g2 bNext -> elaborateSteps ctx env g2 (Node.value restNode) bNext) b2
 
@@ -3478,7 +3051,7 @@ elaborateUse ctx env goal proofRefNode b0 =
     resolveProofRef ctx env proofRefNode b0
         |> Result.andThen
             (\( refIdx, b1 ) ->
-                case Array.get refIdx b1.facts |> Maybe.map .conclusion of
+                case Array.get refIdx b1.facts |> Maybe.map Spec.conclusionOf of
                     Just concl ->
                         if concl == goal then
                             Ok ( refIdx, b1 )
@@ -3495,140 +3068,192 @@ elaborateUse ctx env goal proofRefNode b0 =
 elaborateSimp : ProofCtx -> LowerEnv -> Formula -> Expression -> Builder -> Result ProofError ( Int, Builder )
 elaborateSimp ctx env goal listExpr b0 =
     let
-        lemmaNodes =
-            case unwrapExpr listExpr of
-                ListExpr items ->
-                    items
-
-                _ ->
-                    []
-
         applyNext remaining curGoal bAcc =
             case remaining of
                 [] ->
                     proveFormulaAuto 1 ctx curGoal bAcc
 
                 n :: rest ->
-                    case resolveProofRef ctx env n bAcc of
-                        Ok ( eqIdx, b1 ) ->
-                            case Array.get eqIdx b1.facts |> Maybe.map .conclusion of
-                                Just (FEq eqL eqR) ->
-                                    rewriteGoalWithEq eqIdx eqL eqR curGoal (\g2 bNext -> applyNext rest g2 bNext) b1
+                    resolveEquality ctx env n bAcc
+                        |> Result.andThen
+                            (\( eqIdx, b1 ) ->
+                                case Array.get eqIdx b1.facts |> Maybe.map Spec.conclusionOf of
+                                    Just (FEq eqL eqR) ->
+                                        rewriteGoalWithEq eqIdx eqL eqR curGoal (\g2 bNext -> applyNext rest g2 bNext) b1
 
-                                _ ->
-                                    applyNext rest curGoal b1
-
-                        Err _ ->
-                            applyNext rest curGoal bAcc
+                                    _ ->
+                                        Err (Failure "simp requires verified equality lemmas")
+                            )
     in
-    applyNext lemmaNodes goal b0
+    case unwrapExpr listExpr of
+        ListExpr items ->
+            applyNext items goal b0
+
+        _ ->
+            Err (Failure "simp expects a literal list of lemmas")
+
+
+resolveEquality : ProofCtx -> LowerEnv -> Node Expression -> Builder -> Result ProofError ( Int, Builder )
+resolveEquality ctx env node b =
+    resolveProofRef ctx env node b
+        |> Result.andThen (\( i, next ) -> dischargeImplications ctx i next)
 
 
 resolveProofRef : ProofCtx -> LowerEnv -> Node Expression -> Builder -> Result ProofError ( Int, Builder )
 resolveProofRef ctx env refNode b0 =
-    let
-        ( rawExpr, _ ) =
-            lowerExpr env refNode
-
-        ( headExpr, args ) =
-            unrollApp rawExpr
-    in
-    case headExpr of
-        EVar refName ->
-            -- 1. Check if this is a recursive call to the current theorem (Induction Hypothesis!)
-            let
-                shortRef =
-                    shortName refName
-            in
-            if shortRef == ctx.selfName then
-                -- Match against local IH hypotheses ONLY (strict subterm enforced by NInduct/NNatInduct!)
-                matchInductionHyp ctx args b0
+    case unrollApp (Tuple.first (lowerExpr env refNode)) of
+        ( EGlobal refName, args ) ->
+            if refName == ctx.selfName then
+                firstJust (recursiveReference ctx args b0) ctx.recursive
+                    |> Maybe.withDefault (Err (Failure "Recursive proof call must use the strict structural subterm or natural predecessor in its original argument position"))
 
             else
-                -- 2. Check verified earlier lemmas (splicing their verified DAG certificate!)
-                case Dict.get refName ctx.lemmas |> Maybe.map Just |> Maybe.withDefault (Dict.get shortRef ctx.lemmas) of
+                case Dict.get refName ctx.lemmas of
                     Just lemma ->
                         spliceLemma lemma b0
-                            |> Result.andThen (\pair -> instantiateWithArgs ctx args pair)
+                            |> Result.andThen (instantiateWithArgs args)
 
                     Nothing ->
-                        Err (Failure ("Unknown or unverified proof/lemma reference `" ++ refName ++ "` (circular or out-of-order references are forbidden)"))
+                        Err (Failure ("Unknown or unverified proof/lemma reference " ++ refName ++ " (circular or out-of-order references are forbidden)"))
 
         _ ->
             Err (Failure "Proof reference must name a verified lemma or induction hypothesis")
 
 
-matchInductionHyp : ProofCtx -> List Expr -> Builder -> Result ProofError ( Int, Builder )
-matchInductionHyp ctx args b0 =
+{-| A nested call has two proof obligations. The actual arguments must
+match the original parameter vector, and the chosen child must occur in
+the case value. The latter is proved by primitive evaluation steps.
+-}
+recursiveReference : ProofCtx -> List Expr -> Builder -> RecursiveCall -> Maybe (Result ProofError ( Int, Builder ))
+recursiveReference ctx args b call =
     let
-        -- Look for any hypothesis in ctx.hyps matching substituting `selfParams` with `args`
-        matching =
-            List.filter
-                (\( hypF, _ ) ->
-                    case ctx.ihFormula of
-                        Just ihF ->
-                            hypF == ihF
+        argument parent =
+            let
+                pairs =
+                    List.map2 Tuple.pair ctx.selfParams args
+            in
+            if List.length args == List.length ctx.selfParams && List.all (\( x, actual ) -> x == parent || actual == EVar x) pairs then
+                firstJust
+                    (\( name, actual ) ->
+                        if name == parent then
+                            Just actual
 
-                        Nothing ->
-                            True
-                )
-                ctx.hyps
-    in
-    case matching of
-        ( _, idx ) :: _ ->
-            -- Verify that at least one arg matches the exact subterm variable `ihVar` if set
-            case ctx.ihVar of
-                Just subVar ->
-                    if List.member (EVar subVar) args then
-                        Ok ( idx, b0 )
+                        else
+                            Nothing
+                    )
+                    pairs
+
+            else
+                Nothing
+
+        locate child prefix value =
+            case value of
+                ECtor "::" [ h, t ] ->
+                    if h == child then
+                        Just ( [ child, Elm.listFrom (List.reverse prefix) (ECtor "[]" []), t ], List.length prefix + 1 )
 
                     else
-                        Err (Failure ("Recursive proof call must pass the strict structural subterm `" ++ subVar ++ "` (found " ++ String.join ", " (List.map Elm.exprToString args) ++ ")"))
+                        locate child (h :: prefix) t
 
-                Nothing ->
-                    Err (Failure "Recursive proof call is only allowed inside structural or nat induction")
+                _ ->
+                    Nothing
 
-        [] ->
-            Err (Failure "No induction hypothesis available for recursive proof call")
+        instance child guard =
+            case guard of
+                FForAll _ (FForAll _ (FForAll _ (FImplies (FEval _ children) _))) ->
+                    locate child [] children
+
+                FForAll _ (FImplies (FEval _ (ECtor "Just" [ value ])) _) ->
+                    if child == value then
+                        Just ( [ child ], 0 )
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+
+        apply idx ( terms, fuel ) =
+            instantiateWithArgs terms ( idx, b )
+                |> Result.andThen
+                    (\( i, next ) ->
+                        case Array.get i next.facts |> Maybe.map Spec.conclusionOf of
+                            Just (FImplies (FEval start end) _) ->
+                                emitEvalChain fuel start end next
+                                    |> Result.andThen (\( j, out ) -> emitChecked (NModusPonens i j) out)
+
+                            _ ->
+                                Err (Failure "Expected a guarded induction hypothesis")
+                    )
+    in
+    case call of
+        At expected i ->
+            if args == expected then
+                Just (Ok ( i, b ))
+
+            else
+                Nothing
+
+        InContainer parent guard ->
+            Maybe.map2 apply
+                (findHyp guard ctx.hyps)
+                (argument parent |> Maybe.andThen (\child -> instance child guard))
 
 
+{-| Keep the identity of every node in a transitive import. A diamond of
+lemma uses contributes each original node once, even when two imports have
+different local indices for their shared dependency.
+-}
 spliceLemma : VerifiedLemma -> Builder -> Result ProofError ( Int, Builder )
-spliceLemma lemma b0 =
-    case Dict.get lemma.name b0.lemmaCache of
-        Just cachedIdx ->
-            Ok ( cachedIdx, b0 )
+spliceLemma lemma initial =
+    let
+        go nodes indices b last =
+            case nodes of
+                [] ->
+                    case last of
+                        Just idx ->
+                            Ok ( idx, b )
+
+                        Nothing ->
+                            Err (Failure ("Empty lemma certificate: " ++ lemma.name))
+
+                node :: rest ->
+                    let
+                        index =
+                            Array.length indices
+
+                        origin =
+                            Dict.get index lemma.origins |> Maybe.withDefault ( lemma.name, index )
+
+                        remap i =
+                            Array.get i indices |> Maybe.withDefault -1
+                    in
+                    case Dict.get origin b.imports of
+                        Just old ->
+                            go rest (Array.push old indices) b (Just old)
+
+                        Nothing ->
+                            case emitChecked (mapCertNode remap node) b of
+                                Err e ->
+                                    Err e
+
+                                Ok ( idx, next ) ->
+                                    go rest
+                                        (Array.push idx indices)
+                                        { next | imports = Dict.insert origin idx next.imports, origins = Dict.insert idx origin next.origins }
+                                        (Just idx)
+    in
+    case Dict.get lemma.name initial.lemmaCache of
+        Just old ->
+            Ok ( old, initial )
 
         Nothing ->
-            let
-                offset =
-                    Array.length b0.facts
-
-                shiftedNodes =
-                    List.map (shiftCertNode offset) lemma.certificate.nodes
-
-                go nodes bAcc lastIdx =
-                    case nodes of
-                        [] ->
-                            case lastIdx of
-                                Just idx ->
-                                    Ok ( idx, { bAcc | lemmaCache = Dict.insert lemma.name idx bAcc.lemmaCache } )
-
-                                Nothing ->
-                                    Err (Failure ("Empty lemma certificate: " ++ lemma.name))
-
-                        n :: rest ->
-                            emitChecked n bAcc
-                                |> Result.andThen (\( idx, bNext ) -> go rest bNext (Just idx))
-            in
-            go shiftedNodes b0 Nothing
+            go lemma.certificate.nodes Array.empty initial Nothing
+                |> Result.map (\( i, b ) -> ( i, { b | lemmaCache = Dict.insert lemma.name i b.lemmaCache } ))
 
 
-shiftCertNode : Int -> CertNode -> CertNode
-shiftCertNode off node =
-    let
-        s i =
-            i + off
-    in
+mapCertNode : (Int -> Int) -> CertNode -> CertNode
+mapCertNode s node =
     case node of
         NTrueIntro ->
             NTrueIntro
@@ -3684,6 +3309,9 @@ shiftCertNode off node =
         NStepTotal e ->
             NStepTotal e
 
+        NDelta e ->
+            NDelta e
+
         NStepRaw e ->
             NStepRaw e
 
@@ -3692,6 +3320,9 @@ shiftCertNode off node =
 
         NEvalTrans i j ->
             NEvalTrans (s i) (s j)
+
+        NFinish i ->
+            NFinish (s i)
 
         NSubst v t i j ->
             NSubst v t (s i) (s j)
@@ -3724,59 +3355,20 @@ shiftCertNode off node =
             NIntAxiom ax
 
 
-instantiateWithArgs : ProofCtx -> List Expr -> ( Int, Builder ) -> Result ProofError ( Int, Builder )
-instantiateWithArgs ctx args ( startIdx, b0 ) =
-    let
-        applyArgs remaining idx bAcc =
-            case remaining of
-                [] ->
-                    dischargeImplications ctx idx bAcc
+instantiateWithArgs : List Expr -> ( Int, Builder ) -> Result ProofError ( Int, Builder )
+instantiateWithArgs args ( idx, b ) =
+    case args of
+        [] ->
+            Ok ( idx, b )
 
-                arg :: rest ->
-                    if Elm.isValue ctx.prog arg then
-                        emitChecked (NForAllElim arg idx) bAcc
-                            |> Result.andThen (\( nextIdx, b2 ) -> applyArgs rest nextIdx b2)
-
-                    else
-                        -- Compute arg to a value first, instantiate with value, then rewrite back!
-                        let
-                            ( fuel, val ) =
-                                reduceToValue ctx.prog 200 arg
-                        in
-                        if Elm.isValue ctx.prog val then
-                            emitChecked (NForAllElim val idx) bAcc
-                                |> Result.andThen
-                                    (\( nextIdx, b2 ) ->
-                                        emitChecked (NCompute 0 fuel val arg) b2
-                                            |> Result.andThen
-                                                (\( eqIdx, b3 ) ->
-                                                    case Array.get nextIdx b3.facts |> Maybe.map .conclusion of
-                                                        Just concl ->
-                                                            let
-                                                                tmpl =
-                                                                    replaceExprInFormula val (EVar "$arg") concl
-                                                            in
-                                                            if Set.member "$arg" (Spec.formulaFreeVars tmpl) then
-                                                                emitChecked (NSubst "$arg" tmpl eqIdx nextIdx) b3
-                                                                    |> Result.andThen (\( rwIdx, b4 ) -> applyArgs rest rwIdx b4)
-
-                                                            else
-                                                                applyArgs rest nextIdx b3
-
-                                                        Nothing ->
-                                                            applyArgs rest nextIdx b3
-                                                )
-                                    )
-
-                        else
-                            Err (Failure ("Cannot instantiate universal quantifier with non-value expression: " ++ Elm.exprToString arg))
-    in
-    applyArgs args startIdx b0
+        arg :: rest ->
+            emitChecked (NForAllElim arg idx) b
+                |> Result.andThen (instantiateWithArgs rest)
 
 
 dischargeImplications : ProofCtx -> Int -> Builder -> Result ProofError ( Int, Builder )
 dischargeImplications ctx idx b0 =
-    case Array.get idx b0.facts |> Maybe.map .conclusion of
+    case Array.get idx b0.facts |> Maybe.map Spec.conclusionOf of
         Just (FImplies p _) ->
             case findHyp p ctx.hyps of
                 Just pIdx ->
@@ -3796,6 +3388,80 @@ dischargeImplications ctx idx b0 =
             Ok ( idx, b0 )
 
 
+{-| When applying a quantified induction hypothesis, unfold the left
+application until its argument corresponding to the quantified variable is
+visible. The kernel checks both specialization and the two conversions.
+-}
+usePointwise : ProofCtx -> Int -> Binder -> Formula -> Maybe Binder -> Formula -> Builder -> Result ProofError ( Int, Builder )
+usePointwise ctx idx from premise to target b =
+    case ( premise, target ) of
+        ( FEq lhs _, FEq actual _ ) ->
+            let
+                ( fn, args ) =
+                    unrollApp lhs
+
+                find remaining current =
+                    let
+                        ( head, received ) =
+                            unrollApp current
+
+                        candidate =
+                            if head == fn && List.length received == List.length args then
+                                List.map2 Tuple.pair args received
+                                    |> firstJust
+                                        (\( formal, supplied ) ->
+                                            if formal == EVar from.name then
+                                                Just supplied
+
+                                            else
+                                                Nothing
+                                        )
+
+                            else
+                                Nothing
+
+                        next () =
+                            if remaining <= 0 then
+                                Nothing
+
+                            else
+                                Elm.stepRaw ctx.prog current |> Maybe.andThen (find (remaining - 1))
+                    in
+                    case candidate of
+                        Just value ->
+                            if Elm.subst from.name value lhs == current then
+                                Just value
+
+                            else
+                                next ()
+
+                        Nothing ->
+                            next ()
+            in
+            case find 12 actual of
+                Nothing ->
+                    Err (Failure "No matching pointwise specialization")
+
+                Just arg ->
+                    emitChecked (NForAllElim arg idx) b
+                        |> Result.andThen
+                            (\( i, next ) ->
+                                bridgeFactToGoal ctx i (Spec.substFormula from.name arg premise) target next
+                            )
+                        |> Result.andThen
+                            (\( i, next ) ->
+                                case to of
+                                    Nothing ->
+                                        Ok ( i, next )
+
+                                    Just binder ->
+                                        emitChecked (NForAllIntro binder i) next
+                            )
+
+        _ ->
+            Err (Failure "Expected pointwise equality")
+
+
 bridgeFactToGoal : ProofCtx -> Int -> Formula -> Formula -> Builder -> Result ProofError ( Int, Builder )
 bridgeFactToGoal ctx factIdx factConcl goal b0 =
     case ( factConcl, goal ) of
@@ -3811,12 +3477,12 @@ bridgeFactToGoal ctx factIdx factConcl goal b0 =
 
         ( FForAll y yBody, FForAll x xBody ) ->
             -- Alpha-convert / discharge inner implications under universal quantifier!
-            emitChecked (NForAllElim (EVar x) factIdx) b0
+            emitChecked (NForAllElim (EVar x.name) factIdx) b0
                 |> Result.andThen
                     (\( instIdx, b1 ) ->
                         let
                             instConcl =
-                                Spec.substFormula y (EVar x) yBody
+                                Spec.substFormula y.name (EVar x.name) yBody
                         in
                         if instConcl == xBody then
                             emitChecked (NForAllIntro x instIdx) b1
@@ -3825,13 +3491,19 @@ bridgeFactToGoal ctx factIdx factConcl goal b0 =
                             bridgeFactToGoal ctx instIdx instConcl xBody b1
                                 |> Result.andThen (\( bodyIdx, b2 ) -> emitChecked (NForAllIntro x bodyIdx) b2)
                     )
+                |> resultOrElse (\() -> usePointwise ctx factIdx y yBody (Just x) xBody b0)
+
+        ( FForAll y yBody, FEq _ _ ) ->
+            usePointwise ctx factIdx y yBody Nothing goal b0
 
         ( FEq a b, FEq c d ) ->
             -- Try bridging c == a via Compute, then a == b, then b == d via Compute
             emitComputeEq 200 c a b0
+                |> resultOrElse (\() -> convert c a b0)
                 |> Result.andThen
                     (\( caIdx, b1 ) ->
                         emitComputeEq 200 b d b1
+                            |> resultOrElse (\() -> convert b d b1)
                             |> Result.andThen
                                 (\( bdIdx, b2 ) ->
                                     emitChecked (NTrans caIdx factIdx) b2
@@ -3845,6 +3517,77 @@ bridgeFactToGoal ctx factIdx factConcl goal b0 =
 
 
 -- AUTOMATED PROOF SEARCH (`auto`) -> ALWAYS EMITS CHECKED CERTIFICATES
+
+
+{-| A conjunct is available to tactics only after projection of the
+actual proof. Retain the complete hypothesis for exact use and discharge.
+-}
+extend : ProofCtx -> Formula -> Int -> Builder -> Result ProofError ( ProofCtx, Builder )
+extend ctx formula idx b =
+    let
+        local =
+            { ctx | hyps = ( formula, idx ) :: ctx.hyps }
+    in
+    case formula of
+        FAnd left right ->
+            emitChecked (NAndLeft idx) b
+                |> Result.andThen (\( i, next ) -> extend local left i next)
+                |> Result.andThen
+                    (\( more, next ) ->
+                        emitChecked (NAndRight idx) next
+                            |> Result.andThen (\( j, out ) -> extend more right j out)
+                    )
+
+        _ ->
+            Ok ( local, b )
+
+
+witnesses : ProofCtx -> Binder -> Formula -> List Expr
+witnesses ctx x body =
+    let
+        terms formula =
+            case formula of
+                FEq a b ->
+                    [ a, b ]
+
+                _ ->
+                    []
+
+        add term ( seen, rev ) =
+            let
+                key =
+                    Elm.structuralKey term
+            in
+            if Set.member key seen || not (Elm.isValue ctx.prog term) || Set.member x.name (Elm.freeVars term) then
+                ( seen, rev )
+
+            else
+                case Typing.check ctx.prog ctx.paramTypes term x.sort of
+                    Err _ ->
+                        ( seen, rev )
+
+                    Ok _ ->
+                        ( Set.insert key seen, term :: rev )
+
+        constants =
+            [ EInt 0, EInt 1, EBool True, EBool False, ECtor "[]" [], ECtor "Nothing" [], EUnit, EString "", EChar 'a' ]
+
+        constructors =
+            Dict.get (Typing.typeName x.sort) ctx.prog.types
+                |> Maybe.map (.ctors >> List.filter (\c -> c.arity == 0) >> List.map (\c -> ECtor c.name []))
+                |> Maybe.withDefault []
+
+        candidates =
+            terms body ++ constants ++ constructors ++ List.map EVar (Dict.keys ctx.paramTypes) ++ List.concatMap (Tuple.first >> terms) ctx.hyps
+
+        distinct =
+            List.foldl add ( Set.empty, [] ) candidates |> Tuple.second |> List.reverse
+    in
+    if Set.member x.name (Spec.formulaFreeVars body) then
+        distinct
+
+    else
+        List.take 1 distinct
 
 
 proveFormulaAuto : Int -> ProofCtx -> Formula -> Builder -> Result ProofError ( Int, Builder )
@@ -3862,7 +3605,8 @@ proveFormulaAuto depth ctx goal b0 =
                     emitChecked (NAssume p) b0
                         |> Result.andThen
                             (\( hIdx, b1 ) ->
-                                proveFormulaAuto depth { ctx | hyps = ( p, hIdx ) :: ctx.hyps } q b1
+                                extend ctx p hIdx b1
+                                    |> Result.andThen (\( local, out ) -> proveFormulaAuto depth local q out)
                                     |> Result.andThen (\( qIdx, b2 ) -> emitChecked (NDischarge p qIdx) b2)
                             )
 
@@ -3873,7 +3617,7 @@ proveFormulaAuto depth ctx goal b0 =
                             (\( hf, hIdx ) ->
                                 case hf of
                                     FForAll y yBody ->
-                                        if Spec.substFormula y (EVar x) yBody == body then
+                                        if Spec.substFormula y.name (EVar x.name) yBody == body then
                                             Just hIdx
 
                                         else
@@ -3885,39 +3629,32 @@ proveFormulaAuto depth ctx goal b0 =
                             ctx.hyps
                     of
                         Just hIdx ->
-                            emitChecked (NForAllElim (EVar x) hIdx) b0
+                            emitChecked (NForAllElim (EVar x.name) hIdx) b0
                                 |> Result.andThen (\( eIdx, b1 ) -> emitChecked (NForAllIntro x eIdx) b1)
 
                         Nothing ->
-                            proveFormulaAuto depth ctx body b0
+                            proveFormulaAuto depth { ctx | paramTypes = Dict.insert x.name x.sort ctx.paramTypes } body b0
                                 |> Result.andThen (\( bIdx, b1 ) -> emitChecked (NForAllIntro x bIdx) b1)
 
                 FExists x body ->
-                    -- Try witness candidates (0, True, False, [], or matching equality hyp)
                     let
-                        witnesses =
-                            [ EInt 0, EInt 1, EBool True, EBool False, ECtor "[]" [], EUnit ]
-                                ++ List.filterMap
-                                    (\( f, _ ) ->
-                                        case f of
-                                            FEq _ rhs ->
-                                                if Elm.isValue ctx.prog rhs then
-                                                    Just rhs
+                        options =
+                            witnesses ctx x body |> List.take ctx.witnessBudget
 
-                                                else
-                                                    Nothing
+                        count =
+                            List.length options
 
-                                            _ ->
-                                                Nothing
-                                    )
-                                    ctx.hyps
+                        -- Split the remaining search work across alternatives,
+                        -- so failed subtrees cannot each spend the whole budget.
+                        inner =
+                            { ctx | witnessBudget = (ctx.witnessBudget - count) // max 1 count }
                     in
                     tryFirstCandidate
                         (\w ->
-                            proveFormulaAuto depth ctx (Spec.substFormula x w body) b0
-                                |> Result.andThen (\( wIdx, b1 ) -> emitChecked (NExistsIntro w x body wIdx) b1)
+                            proveFormulaAuto depth inner (Spec.substFormula x.name w body) b0
+                                |> Result.andThen (\( i, b ) -> emitChecked (NExistsIntro w x body i) b)
                         )
-                        witnesses
+                        options
                         (Failure ("Could not find existential witness for: " ++ Spec.formulaToString goal))
 
                 FAnd p q ->
@@ -3932,7 +3669,8 @@ proveFormulaAuto depth ctx goal b0 =
                     emitChecked (NAssume p) b0
                         |> Result.andThen
                             (\( hIdx, b1 ) ->
-                                emitContradiction { ctx | hyps = ( p, hIdx ) :: ctx.hyps } FFalse b1
+                                extend ctx p hIdx b1
+                                    |> Result.andThen (\( local, out ) -> emitContradiction local FFalse out)
                                     |> Result.andThen (\( fIdx, b2 ) -> emitChecked (NDischarge p fIdx) b2)
                                     |> Result.andThen (\( impIdx, b3 ) -> emitChecked (NNotIntro p impIdx) b3)
                             )
@@ -3948,6 +3686,9 @@ proveFormulaAuto depth ctx goal b0 =
 
                 FFalse ->
                     emitContradiction ctx FFalse b0
+
+                FReach _ _ ->
+                    Err (Failure "Raw reduction is internal")
 
                 FEval a b ->
                     emitEvalChain 300 a b b0
@@ -3967,6 +3708,72 @@ proveFormulaAuto depth ctx goal b0 =
                         ]
 
 
+{-| Search for a finite common reduct without assuming termination of
+either term. Every transition, including steps before a symbolic block,
+must be replayed by the kernel. The search budget is local to refl and
+never supplements an explicit compute command.
+-}
+convert : Expr -> Expr -> Builder -> Result ProofError ( Int, Builder )
+convert left right b =
+    let
+        path target current rev remaining =
+            if remaining == 0 || not (Elm.withinTermBudget current) || current == target then
+                ( current, rev )
+
+            else
+                case Elm.stepRaw b.prog current of
+                    Nothing ->
+                        ( current, rev )
+
+                    Just next ->
+                        if next == current then
+                            ( current, rev )
+
+                        else
+                            path target next (current :: rev) (remaining - 1)
+
+        chain start steps builder =
+            let
+                follow term res =
+                    res
+                        |> Result.andThen
+                            (\( i, acc ) ->
+                                emitChecked (NDelta term) acc
+                                    |> Result.andThen (\( j, out ) -> emitChecked (NTrans i j) out)
+                            )
+            in
+            List.foldr follow (emitChecked (NRefl start) builder) steps
+
+        combine ls rs =
+            chain left ls b
+                |> Result.andThen
+                    (\( i, next ) ->
+                        chain right rs next
+                            |> Result.andThen (\( j, out ) -> emitChecked (NSym j) out)
+                            |> Result.andThen (\( j, out ) -> emitChecked (NTrans i j) out)
+                    )
+
+        ( l, lsRev ) =
+            path right left [] 96
+    in
+    if Elm.equivalent l right then
+        combine lsRev []
+
+    else
+        let
+            ( r, rsRev ) =
+                path left right [] 96
+        in
+        if Elm.equivalent r left then
+            combine [] rsRev
+
+        else if Elm.equivalent l r then
+            combine lsRev rsRev
+
+        else
+            Err (Failure "No common call-by-value reduct")
+
+
 proveByCompute : Int -> ProofCtx -> Formula -> Builder -> Result ProofError ( Int, Builder )
 proveByCompute fuel ctx goal b0 =
     case goal of
@@ -3980,7 +3787,8 @@ proveByCompute fuel ctx goal b0 =
                     Ok res
 
                 Err _ ->
-                    proveByHypRewriteAndCompute 4 ctx goal b0
+                    convert a b b0
+                        |> resultOrElse (\() -> proveByHypRewriteAndCompute 4 ctx goal b0)
 
         FEval a b ->
             emitEvalChain fuel a b b0
@@ -4204,7 +4012,15 @@ extractEqualityHyps hyps b0 =
                                             ( base, bAcc )
 
                                 _ ->
-                                    ( base, bAcc )
+                                    let
+                                        red =
+                                            rewriteAndReduceHyp idx a b bAcc
+                                    in
+                                    if red.lhs /= a || red.rhs /= b then
+                                        ( ( red.idx, red.lhs, red.rhs ) :: base, red.builder )
+
+                                    else
+                                        ( base, bAcc )
 
                         _ ->
                             let
@@ -4260,69 +4076,106 @@ proveByCaseSplitAuto depth ctx goal b0 =
 
 splitOnBlockingExpr : Int -> ProofCtx -> Formula -> Formula -> Builder -> Result ProofError ( Int, Builder )
 splitOnBlockingExpr depth ctx simplifiedGoal origGoal b0 =
-    -- 0. If a hypothesis asserts `Maybe.map _ scrut == Just _` where `scrut` is relevant to `simplifiedGoal`
-    --    and isn't yet split into `Just _` / `Nothing`, case-split `scrut : Maybe` first!
+    let
+        decided expr =
+            Set.member (Elm.structuralKey expr) ctx.decided
+                || List.any
+                    (\( f, _ ) ->
+                        case f of
+                            FEq a (EBool _) ->
+                                a == expr
+
+                            FEq a (ECtor _ _) ->
+                                a == expr
+
+                            _ ->
+                                False
+                    )
+                    ctx.hyps
+
+        choose expr proof =
+            if decided expr then
+                Err (Failure "Case already decided")
+
+            else
+                proof { ctx | decided = Set.insert (Elm.structuralKey expr) ctx.decided }
+
+        split expr typeName =
+            choose expr
+                (\local ->
+                    case expr of
+                        EVar v ->
+                            proveByStructuralInduct depth local v origGoal b0
+                                |> resultOrElse (\() -> splitOnTotalExpr depth local typeName expr origGoal b0)
+
+                        _ ->
+                            splitOnTotalExpr depth local typeName expr origGoal b0
+                )
+
+        boolean test =
+            choose test
+                (\local ->
+                    let
+                        branch val b =
+                            let
+                                h =
+                                    FEq test (EBool val)
+                            in
+                            emitChecked (NAssume h) b
+                                |> Result.andThen (\( i, next ) -> proveFormulaAuto depth { local | hyps = ( h, i ) :: local.hyps } origGoal next)
+                    in
+                    branch True b0
+                        |> Result.andThen
+                            (\( i, next ) ->
+                                branch False next |> Result.andThen (\( j, out ) -> emitChecked (NBoolCases test i j) out)
+                            )
+                )
+
+        fallback () =
+            let
+                relevant =
+                    Spec.formulaFreeVars simplifiedGoal
+
+                available x =
+                    Set.member x relevant && not (decided (EVar x))
+
+                candidates =
+                    findBlockingCaseVars ctx.prog simplifiedGoal ++ Dict.keys ctx.paramTypes
+            in
+            tryFirstCandidate
+                (\x -> choose (EVar x) (\local -> proveByStructuralInduct depth local x origGoal b0))
+                (List.filter available (dedupStrings candidates))
+                (Failure ("Auto could not prove: " ++ Spec.formulaToString origGoal))
+    in
     case findUnsplitMaybeMapHyp simplifiedGoal ctx of
-        Just scrutExpr ->
-            splitOnTotalExpr depth ctx "Maybe" scrutExpr origGoal b0
+        Just expr ->
+            split expr "Maybe"
 
         Nothing ->
-            -- 1. If a blocking `EIf` condition does NOT itself contain a blocking `ECase`, split the boolean condition first.
-            --    Otherwise unpack the blocking `ECase` scrutinee first (e.g., `Theorem rec` inside `sameProgram`)!
             case findBlockingCondition ctx.prog simplifiedGoal of
-                Just condExpr ->
-                    case findBlockingCaseInExpr ctx.prog condExpr of
-                        Just ( EVar vName, typeName ) ->
-                            proveByStructuralInduct depth ctx vName origGoal b0
-                                |> resultOrElse (\() -> splitOnTotalExpr depth ctx typeName (EVar vName) origGoal b0)
-
-                        Just ( scrutExpr, typeName ) ->
-                            splitOnTotalExpr depth ctx typeName scrutExpr origGoal b0
+                Just test ->
+                    case findBlockingCaseInExpr ctx.prog test of
+                        Just ( expr, typeName ) ->
+                            split expr typeName
 
                         Nothing ->
-                            let
-                                hTFormula =
-                                    FEq condExpr (EBool True)
+                            if decided test then
+                                fallback ()
 
-                                hFFormula =
-                                    FEq condExpr (EBool False)
-                            in
-                            emitChecked (NAssume hTFormula) b0
-                                |> Result.andThen
-                                    (\( hT, b1 ) ->
-                                        proveFormulaAuto depth { ctx | hyps = ( hTFormula, hT ) :: ctx.hyps } origGoal b1
-                                            |> Result.andThen
-                                                (\( tIdx, b2 ) ->
-                                                    emitChecked (NAssume hFFormula) b2
-                                                        |> Result.andThen
-                                                            (\( hF, b3 ) ->
-                                                                proveFormulaAuto depth { ctx | hyps = ( hFFormula, hF ) :: ctx.hyps } origGoal b3
-                                                                    |> Result.andThen (\( fIdx, b4 ) -> emitChecked (NBoolCases condExpr tIdx fIdx) b4)
-                                                            )
-                                                )
-                                    )
+                            else
+                                boolean test
 
                 Nothing ->
-                    -- 2. Look for a blocking `ECase scrut arms` (including total non-variable scrutinees like `Elm.stepTotal prog e` or `Check.replayReduce fuel prog next`!)
                     case findBlockingCaseScrut ctx.prog simplifiedGoal of
-                        Just ( EVar vName, typeName ) ->
-                            proveByStructuralInduct depth ctx vName origGoal b0
-                                |> resultOrElse (\() -> splitOnTotalExpr depth ctx typeName (EVar vName) origGoal b0)
+                        Just ( expr, typeName ) ->
+                            if decided expr then
+                                fallback ()
 
-                        Just ( scrutExpr, typeName ) ->
-                            splitOnTotalExpr depth ctx typeName scrutExpr origGoal b0
+                            else
+                                split expr typeName
 
                         Nothing ->
-                            -- 3. Try structural induction on any ADT parameter variable
-                            let
-                                candidates =
-                                    findBlockingCaseVars ctx.prog simplifiedGoal
-                                        ++ Dict.keys ctx.paramTypes
-                            in
-                            tryFirstCandidate
-                                (\vName -> proveByStructuralInduct depth ctx vName origGoal b0)
-                                (dedupStrings candidates)
-                                (Failure ("Auto could not prove: " ++ Spec.formulaToString origGoal))
+                            fallback ()
 
 
 findUnsplitMaybeMapHyp : Formula -> ProofCtx -> Maybe Expr
@@ -4349,7 +4202,7 @@ findUnsplitMaybeMapHyp simplifiedGoal ctx =
     firstJust
         (\( f, _ ) ->
             case f of
-                FEq (EApp (EApp (EVar "Maybe.map") _) scrut) (ECtor "Just" _) ->
+                FEq (EApp (EApp (EGlobal "Maybe.map") _) scrut) (ECtor "Just" _) ->
                     case scrut of
                         ECtor "Just" _ ->
                             Nothing
@@ -4402,7 +4255,7 @@ splitOnTotalExpr depth ctx typeName scrutExpr goal b0 =
                         case ctors of
                             [] ->
                                 emitChecked
-                                    (NInduct typeName scVar inductBody (List.reverse cvAcc) (List.reverse idxAcc))
+                                    (NInduct typeName (inductionBinder ctx typeName scVar inductBody) inductBody (List.reverse cvAcc) (List.reverse idxAcc))
                                     bAcc
                                     |> Result.andThen (\( faIdx, b1 ) -> emitChecked (NForAllElim scrutExpr faIdx) b1)
                                     |> Result.andThen
@@ -4559,7 +4412,7 @@ instantiateForAllHyps simplifiedGoal ctx b0 =
                 ( ( x, body, idx ), witness ) :: rest ->
                     let
                         instF =
-                            Spec.substFormula x witness body
+                            Spec.substFormula x.name witness body
                     in
                     if findHyp instF ctx.hyps /= Nothing || findHyp instF acc /= Nothing then
                         go rest acc bAcc
@@ -4638,6 +4491,7 @@ proveByStructuralInduct depth ctx varName goal b0 =
     let
         maybeType =
             Dict.get varName ctx.paramTypes
+                |> Maybe.map Typing.typeName
                 |> Maybe.andThen
                     (\t ->
                         if Dict.member t ctx.prog.types then
@@ -4700,7 +4554,7 @@ proveByStructuralInduct depth ctx varName goal b0 =
                             case ctors of
                                 [] ->
                                     emitChecked
-                                        (NInduct typeName varName inductBody (List.reverse cvAcc) (List.reverse idxAcc))
+                                        (NInduct typeName (inductionBinder ctx typeName varName inductBody) inductBody (List.reverse cvAcc) (List.reverse idxAcc))
                                         bAcc
                                         |> Result.andThen
                                             (\( faIdx, b1 ) ->
@@ -4742,16 +4596,12 @@ proveByStructuralInduct depth ctx varName goal b0 =
                                         branchGoal =
                                             Spec.substFormula varName patExpr inductBody
 
-                                        recVars =
-                                            ctor.recFields |> List.filterMap (\i -> listAt i vars)
+                                        hypotheses =
+                                            Spec.inductionHypotheses ctx.prog (inductionBinder ctx typeName varName inductBody) inductBody ctor.name vars
 
                                         ( ihHyps, b1 ) =
                                             List.foldl
-                                                (\rv ( ha, ba ) ->
-                                                    let
-                                                        ihF =
-                                                            Spec.substFormula varName (EVar rv) inductBody
-                                                    in
+                                                (\( _, ihF ) ( ha, ba ) ->
                                                     case emitChecked (NAssume ihF) ba of
                                                         Ok ( ihIdx, ba2 ) ->
                                                             ( ( ihF, ihIdx ) :: ha, ba2 )
@@ -4760,7 +4610,7 @@ proveByStructuralInduct depth ctx varName goal b0 =
                                                             ( ha, ba )
                                                 )
                                                 ( [], bAcc )
-                                                recVars
+                                                hypotheses
 
                                         ctxBranch =
                                             { ctx | hyps = ihHyps ++ independentHyps }
@@ -5085,7 +4935,7 @@ emitContradiction ctx goal b0 =
 
 fstEq : Int -> Builder -> Expr
 fstEq idx b =
-    case Array.get idx b.facts |> Maybe.map .conclusion of
+    case Array.get idx b.facts |> Maybe.map Spec.conclusionOf of
         Just (FEq a _) ->
             a
 
@@ -5095,7 +4945,7 @@ fstEq idx b =
 
 sndEq : Int -> Builder -> Expr
 sndEq idx b =
-    case Array.get idx b.facts |> Maybe.map .conclusion of
+    case Array.get idx b.facts |> Maybe.map Spec.conclusionOf of
         Just (FEq _ y) ->
             y
 
@@ -5163,7 +5013,8 @@ emitOmega ctx goal b0 =
             emitChecked (NAssume p) b0
                 |> Result.andThen
                     (\( hIdx, b1 ) ->
-                        emitOmega { ctx | hyps = ( p, hIdx ) :: ctx.hyps } q b1
+                        extend ctx p hIdx b1
+                            |> Result.andThen (\( local, out ) -> emitOmega local q out)
                             |> Result.andThen (\( qIdx, b2 ) -> emitChecked (NDischarge p qIdx) b2)
                     )
 
@@ -5186,23 +5037,37 @@ emitOmega ctx goal b0 =
                     )
 
         FEq (EPrim PLt [ a, b ]) (EBool True) ->
-            -- Reduce `a < b` to `a + 1 <= b` via AxLeSuccToLt!
-            emitOmega ctx (FEq (EPrim PLe [ EPrim PAdd [ a, EInt 1 ], b ]) (EBool True)) b0
-                |> Result.andThen
-                    (\( leIdx, b1 ) ->
-                        emitChecked (NIntAxiom (AxLeSuccToLt a b)) b1
-                            |> Result.andThen (\( axIdx, b2 ) -> emitChecked (NModusPonens axIdx leIdx) b2)
-                    )
+            case expandHypFacts ctx b0 of
+                Ok ( additional, next ) ->
+                    case findHyp goal (additional ++ ctx.hyps) of
+                        Just i ->
+                            Ok ( i, next )
+
+                        Nothing ->
+                            proveStrictInteger ctx a b b0
+
+                Err _ ->
+                    proveStrictInteger ctx a b b0
 
         FEq (EPrim PLe [ a, b ]) (EBool True) ->
             proveLeWithOmega ctx a b b0
 
         FEq a b ->
-            -- Try proving linear algebraic equality `a == b` by canonical normalization!
             emitLinearEq ctx a b b0
 
         _ ->
             Err (Failure ("omega cannot handle non-arithmetic goal: " ++ Spec.formulaToString goal))
+
+
+proveStrictInteger : ProofCtx -> Expr -> Expr -> Builder -> Result ProofError ( Int, Builder )
+proveStrictInteger ctx a b b0 =
+    -- Reduce `a < b` to `a + 1 <= b` via AxLeSuccToLt!
+    emitOmega ctx (FEq (EPrim PLe [ EPrim PAdd [ a, EInt 1 ], b ]) (EBool True)) b0
+        |> Result.andThen
+            (\( leIdx, b1 ) ->
+                emitChecked (NIntAxiom (AxLeSuccToLt a b)) b1
+                    |> Result.andThen (\( axIdx, b2 ) -> emitChecked (NModusPonens axIdx leIdx) b2)
+            )
 
 
 proveLeWithOmega : ProofCtx -> Expr -> Expr -> Builder -> Result ProofError ( Int, Builder )
@@ -5244,7 +5109,7 @@ proveLeWithOmega ctx rawA rawB b0 =
                                                                                             |> Result.andThen
                                                                                                 (\( leCoreIdx, b8 ) ->
                                                                                                     -- Transport `a2 <= b2Expr == True` back to `rawA <= rawB == True`
-                                                                                                    transportLeEq fullAIdx fullBIdx rawA a2 rawB b2Expr leCoreIdx b8
+                                                                                                    transportLeEq fullAIdx fullBIdx rawA b2Expr leCoreIdx b8
                                                                                                 )
                                                                                     )
                                                                         )
@@ -5255,8 +5120,8 @@ proveLeWithOmega ctx rawA rawB b0 =
             )
 
 
-transportLeEq : Int -> Int -> Expr -> Expr -> Expr -> Expr -> Int -> Builder -> Result ProofError ( Int, Builder )
-transportLeEq fullAIdx fullBIdx _ a2 rawB b2 leCoreIdx b0 =
+transportLeEq : Int -> Int -> Expr -> Expr -> Int -> Builder -> Result ProofError ( Int, Builder )
+transportLeEq fullAIdx fullBIdx a1 b2 leCoreIdx b0 =
     emitChecked (NSym fullAIdx) b0
         |> Result.andThen
             (\( symA, b1 ) ->
@@ -5266,15 +5131,6 @@ transportLeEq fullAIdx fullBIdx _ a2 rawB b2 leCoreIdx b0 =
                             emitChecked (NSym fullBIdx) b2_
                                 |> Result.andThen
                                     (\( symB, b3 ) ->
-                                        let
-                                            a1 =
-                                                case Array.get fullAIdx b3.facts |> Maybe.map .conclusion of
-                                                    Just (FEq origA _) ->
-                                                        origA
-
-                                                    _ ->
-                                                        a2
-                                        in
                                         emitChecked (NSubst "$lb" (FEq (EPrim PLe [ a1, EVar "$lb" ]) (EBool True)) symB step1) b3
                                     )
                         )
@@ -5310,7 +5166,7 @@ proveReducedLe ctx a b b0 =
                                     proveNormalizedLe ctx normA normB b2
                                         |> Result.andThen
                                             (\( normLeIdx, b3 ) ->
-                                                transportLeEq normAIdx normBIdx a normA b normB normLeIdx b3
+                                                transportLeEq normAIdx normBIdx a normB normLeIdx b3
                                             )
                                 )
                     )
@@ -5465,7 +5321,7 @@ proveAtomNonNeg ctx atom b0 =
 
         Nothing ->
             case atom of
-                EApp (EVar "List.length") listExpr ->
+                EApp (EGlobal "List.length") listExpr ->
                     -- Prove `∀xs. 0 <= List.length xs == True` by genuine `NInduct "List"`!
                     proveListLengthNonNeg listExpr b0
 
@@ -5489,7 +5345,7 @@ proveListLengthNonNeg listExpr b0 =
             "$lenXs"
 
         body =
-            FEq (EPrim PLe [ EInt 0, EApp (EVar "List.length") (EVar varName) ]) (EBool True)
+            FEq (EPrim PLe [ EInt 0, EApp (EGlobal "List.length") (EVar varName) ]) (EBool True)
 
         cacheKey =
             "$builtin_list_length_nonneg"
@@ -5503,16 +5359,16 @@ proveListLengthNonNeg listExpr b0 =
                     -- Base: 0 <= List.length [] == True
                     let
                         baseLhs =
-                            EPrim PLe [ EInt 0, EApp (EVar "List.length") (ECtor "[]" []) ]
+                            EPrim PLe [ EInt 0, EApp (EGlobal "List.length") (ECtor "[]" []) ]
 
                         tExpr =
                             EVar "$lenT"
 
                         lenT =
-                            EApp (EVar "List.length") tExpr
+                            EApp (EGlobal "List.length") tExpr
 
                         lenCons =
-                            EApp (EVar "List.length") (ECtor "::" [ EVar "$lenH", tExpr ])
+                            EApp (EGlobal "List.length") (ECtor "::" [ EVar "$lenH", tExpr ])
 
                         ihFormula =
                             FEq (EPrim PLe [ EInt 0, lenT ]) (EBool True)
@@ -5549,7 +5405,7 @@ proveListLengthNonNeg listExpr b0 =
                                                                                                 |> Result.andThen
                                                                                                     (\( stepIdx, b14 ) ->
                                                                                                         emitChecked
-                                                                                                            (NInduct "List" varName body [ ( "[]", [] ), ( "::", [ "$lenH", "$lenT" ] ) ] [ baseIdx, stepIdx ])
+                                                                                                            (NInduct "List" (Binder varName (Named "List" [ Generic "item" ])) body [ ( "[]", [] ), ( "::", [ "$lenH", "$lenT" ] ) ] [ baseIdx, stepIdx ])
                                                                                                             b14
                                                                                                             |> Result.map (\( faIdx, b15 ) -> ( faIdx, { b15 | lemmaCache = Dict.insert cacheKey faIdx b15.lemmaCache } ))
                                                                                                     )
@@ -5578,7 +5434,7 @@ proveListLengthNonNeg listExpr b0 =
                                     emitChecked (NCompute 0 fuel val listExpr) b2
                                         |> Result.andThen
                                             (\( eqIdx, b3 ) ->
-                                                emitChecked (NSubst "$l" (FEq (EPrim PLe [ EInt 0, EApp (EVar "List.length") (EVar "$l") ]) (EBool True)) eqIdx instIdx) b3
+                                                emitChecked (NSubst "$l" (FEq (EPrim PLe [ EInt 0, EApp (EGlobal "List.length") (EVar "$l") ]) (EBool True)) eqIdx instIdx) b3
                                             )
                                 )
 
@@ -5590,184 +5446,264 @@ proveListLengthNonNeg listExpr b0 =
 expandHypFacts : ProofCtx -> Builder -> Result ProofError ( List ( Formula, Int ), Builder )
 expandHypFacts ctx b0 =
     let
-        go hyps acc bAcc =
-            case hyps of
-                [] ->
-                    Ok ( acc, bAcc )
+        -- Only closed kernel rules produce new edges. In particular a
+        -- reversed comparison is an equality for BOTH Boolean results.
+        reverse ax idx b =
+            emitChecked (NIntAxiom ax) b
+                |> Result.andThen (\( i, b1 ) -> emitChecked (NSym i) b1)
+                |> Result.andThen (\( j, b2 ) -> emitChecked (NTrans j idx) b2)
 
-                ( FEq (EPrim PLe [ x, y ]) (EBool False), idx ) :: rest ->
-                    -- `x <= y == False` ==> `y < x == True` ==> `y + 1 <= x == True` and `y <= x == True`
-                    emitChecked (NIntAxiom (AxNotLeToGt x y)) bAcc
-                        |> Result.andThen (\( ax1, b1 ) -> emitChecked (NModusPonens ax1 idx) b1)
-                        |> Result.andThen
-                            (\( ltIdx, b2 ) ->
-                                emitChecked (NIntAxiom (AxLtToLeSucc y x)) b2
-                                    |> Result.andThen (\( ax2, b3 ) -> emitChecked (NModusPonens ax2 ltIdx) b3)
-                                    |> Result.andThen
-                                        (\( leSuccIdx, b4 ) ->
-                                            emitChecked (NIntAxiom (AxLtToLe y x)) b4
-                                                |> Result.andThen (\( ax3, b5 ) -> emitChecked (NModusPonens ax3 ltIdx) b5)
-                                                |> Result.andThen
-                                                    (\( leIdx, b6 ) ->
-                                                        let
-                                                            newFacts =
-                                                                [ ( FEq (EPrim PLt [ y, x ]) (EBool True), ltIdx )
-                                                                , ( FEq (EPrim PLe [ EPrim PAdd [ y, EInt 1 ], x ]) (EBool True), leSuccIdx )
-                                                                , ( FEq (EPrim PLe [ y, x ]) (EBool True), leIdx )
-                                                                ]
-                                                        in
-                                                        go rest (newFacts ++ acc) b6
-                                                    )
-                                        )
-                            )
+        imply ax idx b =
+            emitChecked (NIntAxiom ax) b
+                |> Result.andThen (\( i, b1 ) -> emitChecked (NModusPonens i idx) b1)
 
-                ( FEq (EPrim PLt [ x, y ]) (EBool False), idx ) :: rest ->
-                    emitChecked (NIntAxiom (AxNotLtToLe x y)) bAcc
-                        |> Result.andThen (\( ax1, b1 ) -> emitChecked (NModusPonens ax1 idx) b1)
-                        |> Result.andThen
-                            (\( leIdx, b2 ) ->
-                                go rest (( FEq (EPrim PLe [ y, x ]) (EBool True), leIdx ) :: acc) b2
-                            )
+        add proof ( collected, b ) =
+            case proof b of
+                Err _ ->
+                    ( collected, b )
 
-                ( FEq (EPrim PLt [ x, y ]) (EBool True), idx ) :: rest ->
-                    emitChecked (NIntAxiom (AxLtToLeSucc x y)) bAcc
-                        |> Result.andThen (\( ax1, b1 ) -> emitChecked (NModusPonens ax1 idx) b1)
-                        |> Result.andThen
-                            (\( leSuccIdx, b2 ) ->
-                                emitChecked (NIntAxiom (AxLtToLe x y)) b2
-                                    |> Result.andThen (\( ax2, b3 ) -> emitChecked (NModusPonens ax2 idx) b3)
-                                    |> Result.andThen
-                                        (\( leIdx, b4 ) ->
-                                            let
-                                                newFacts =
-                                                    [ ( FEq (EPrim PLe [ EPrim PAdd [ x, EInt 1 ], y ]) (EBool True), leSuccIdx )
-                                                    , ( FEq (EPrim PLe [ x, y ]) (EBool True), leIdx )
-                                                    ]
-                                            in
-                                            go rest (newFacts ++ acc) b4
-                                        )
-                            )
+                Ok ( idx, next ) ->
+                    case Array.get idx next.facts of
+                        Nothing ->
+                            ( collected, b )
 
-                ( FEq (EPrim PGe [ x, y ]) (EBool True), idx ) :: rest ->
-                    emitChecked (NIntAxiom (AxGeToLe x y)) bAcc
-                        |> Result.andThen (\( ax, b1 ) -> emitChecked (NSym ax) b1)
-                        |> Result.andThen (\( sym, b2 ) -> emitChecked (NTrans sym idx) b2)
-                        |> Result.andThen (\( leIdx, b3 ) -> go rest (( FEq (EPrim PLe [ y, x ]) (EBool True), leIdx ) :: acc) b3)
+                        Just fact ->
+                            ( ( Spec.conclusionOf fact, idx ) :: collected, next )
 
-                ( FEq (EPrim PGt [ x, y ]) (EBool True), idx ) :: rest ->
-                    emitChecked (NIntAxiom (AxGtToLt x y)) bAcc
-                        |> Result.andThen (\( ax, b1 ) -> emitChecked (NSym ax) b1)
-                        |> Result.andThen (\( sym, b2 ) -> emitChecked (NTrans sym idx) b2)
-                        |> Result.andThen (\( ltIdx, b3 ) -> go (( FEq (EPrim PLt [ y, x ]) (EBool True), ltIdx ) :: rest) (( FEq (EPrim PLt [ y, x ]) (EBool True), ltIdx ) :: acc) b3)
+        derive ( f, idx ) acc =
+            case f of
+                FEq (EPrim PGe [ x, y ]) (EBool _) ->
+                    add (reverse (AxGeToLe x y) idx) acc
 
-                _ :: rest ->
-                    go rest acc bAcc
+                FEq (EPrim PGt [ x, y ]) (EBool _) ->
+                    add (reverse (AxGtToLt x y) idx) acc
+
+                _ ->
+                    acc
+
+        weaken ( f, idx ) acc =
+            case f of
+                FEq (EPrim PLe [ x, y ]) (EBool False) ->
+                    add (imply (AxNotLeToGt x y) idx) acc
+
+                FEq (EPrim PLt [ x, y ]) (EBool False) ->
+                    add (imply (AxNotLtToLe x y) idx) acc
+
+                _ ->
+                    acc
+
+        strict ( f, idx ) acc =
+            case f of
+                FEq (EPrim PLt [ x, y ]) (EBool True) ->
+                    acc
+                        |> add (imply (AxLtToLeSucc x y) idx)
+                        |> add (imply (AxLtToLe x y) idx)
+
+                _ ->
+                    acc
+
+        -- Transport each available inequality to the same endpoint
+        -- representation used for goals. Retain the original edge as well.
+        normalize ( f, idx ) acc =
+            case f of
+                FEq (EPrim PLe [ x, y ]) (EBool True) ->
+                    let
+                        ( fx, a ) =
+                            reduceToNormal ctx.prog 150 x
+
+                        ( fy, z ) =
+                            reduceToNormal ctx.prog 150 y
+
+                        proof b =
+                            emitChecked (NCompute 0 fx a x) b
+                                |> Result.andThen
+                                    (\( ix, b1 ) ->
+                                        emitChecked (NCompute 0 fy z y) b1
+                                            |> Result.andThen (\( iy, b2 ) -> transportLeEq ix iy a y idx b2)
+                                    )
+                    in
+                    if a == x && z == y then
+                        acc
+
+                    else
+                        add proof acc
+
+                _ ->
+                    acc
+
+        phase transform ( prev, b ) =
+            List.foldl transform ( prev, b ) (prev ++ ctx.hyps)
     in
-    go ctx.hyps [] b0
+    ( [], b0 )
+        |> phase derive
+        |> phase weaken
+        |> phase strict
+        |> phase normalize
+        |> Ok
 
 
+{-| Build adjacency sets once. Enqueue each reachable vertex once and
+share the reversed path with its predecessor. Two lists form a FIFO.
+-}
 proveLeByTransitivity : ProofCtx -> Expr -> Expr -> Builder -> Result ProofError ( Int, Builder )
 proveLeByTransitivity ctx start target b0 =
     let
+        key =
+            Elm.structuralKey
+
+        add ( fact, idx ) graph =
+            case fact of
+                FEq (EPrim PLe [ x, y ]) (EBool True) ->
+                    Dict.update (key x)
+                        (\old -> Just (Dict.insert (key y) ( y, idx ) (Maybe.withDefault Dict.empty old)))
+                        graph
+
+                _ ->
+                    graph
+
         edges =
-            List.filterMap
-                (\( f, idx ) ->
-                    case f of
-                        FEq (EPrim PLe [ x, y ]) (EBool True) ->
-                            Just ( x, y, idx )
+            List.foldl add Dict.empty ctx.hyps
 
-                        _ ->
-                            Nothing
-                )
-                ctx.hyps
+        destination =
+            key target
 
-        -- BFS up to depth 5 over `<=` edges
-        bfs queue visited =
-            case queue of
+        search front back visited =
+            case front of
                 [] ->
-                    Nothing
+                    if List.isEmpty back then
+                        Nothing
+
+                    else
+                        search (List.reverse back) [] visited
 
                 ( cur, path ) :: rest ->
-                    if cur == target then
+                    if cur == destination then
                         Just (List.reverse path)
-
-                    else if List.length path >= 5 then
-                        bfs rest visited
 
                     else
                         let
-                            nextSteps =
-                                List.filterMap
-                                    (\( x, y, idx ) ->
-                                        if x == cur && not (List.member y visited) then
-                                            Just ( y, ( x, y, idx ) :: path )
+                            enqueue next edge ( queue, seen ) =
+                                if Set.member next seen then
+                                    ( queue, seen )
 
-                                        else
-                                            Nothing
-                                    )
-                                    edges
+                                else
+                                    ( ( next, edge :: path ) :: queue, Set.insert next seen )
+
+                            ( pending, known ) =
+                                Dict.foldl enqueue ( back, visited ) (Dict.get cur edges |> Maybe.withDefault Dict.empty)
                         in
-                        bfs (rest ++ nextSteps) (cur :: visited)
+                        search rest pending known
+
+        chain cur idx remaining b =
+            case remaining of
+                [] ->
+                    Ok ( idx, b )
+
+                ( next, edge ) :: more ->
+                    case
+                        emitChecked (NAndIntro idx edge) b
+                            |> Result.andThen
+                                (\( both, b1 ) ->
+                                    emitChecked (NIntAxiom (AxLeTrans start cur next)) b1
+                                        |> Result.andThen (\( ax, b2 ) -> emitChecked (NModusPonens ax both) b2)
+                                )
+                    of
+                        Err e ->
+                            Err e
+
+                        Ok ( i, out ) ->
+                            chain next i more out
     in
-    case bfs [ ( start, [] ) ] [] of
+    case search [ ( key start, [] ) ] [] (Set.singleton (key start)) of
         Nothing ->
             Err (Failure ("omega could not prove: " ++ Elm.exprToString start ++ " <= " ++ Elm.exprToString target))
 
         Just [] ->
             emitChecked (NIntAxiom (AxLeRefl start)) b0
 
-        Just (( _, _, firstIdx ) :: restPath) ->
-            let
-                chain curY curIdx remaining bAcc =
-                    case remaining of
-                        [] ->
-                            Ok ( curIdx, bAcc )
-
-                        ( _, nextY, edgeIdx ) :: more ->
-                            emitChecked (NAndIntro curIdx edgeIdx) bAcc
-                                |> Result.andThen (\( conj, b1 ) -> emitChecked (NIntAxiom (AxLeTrans start curY nextY)) b1 |> Result.andThen (\( tr, b2 ) -> emitChecked (NModusPonens tr conj) b2))
-                                |> Result.andThen (\( combined, b3 ) -> chain nextY combined more b3)
-            in
-            let
-                firstY =
-                    case Array.get firstIdx b0.facts |> Maybe.map .conclusion of
-                        Just (FEq (EPrim PLe [ _, y ]) _) ->
-                            y
-
-                        _ ->
-                            target
-            in
-            chain firstY firstIdx restPath b0
+        Just (( next, idx ) :: rest) ->
+            chain next idx rest b0
 
 
 rewriteExprWithEqHyps : List ( Formula, Int ) -> Expr -> Builder -> Result ProofError ( Int, Expr, Builder )
 rewriteExprWithEqHyps hyps startExpr b0 =
     let
-        go remaining curExpr curEqIdx bAcc =
-            case remaining of
-                [] ->
-                    Ok ( curEqIdx, curExpr, bAcc )
-
-                ( FEq (EVar v) rhs, hIdx ) :: rest ->
-                    if Set.member v (Elm.freeVars curExpr) && not (Set.member v (Elm.freeVars rhs)) then
-                        let
-                            nextExpr =
-                                Elm.subst v rhs curExpr
-
-                            tmpl =
-                                FEq startExpr (Elm.subst v (EVar "$e") curExpr)
-                        in
-                        emitChecked (NSubst "$e" tmpl hIdx curEqIdx) bAcc
-                            |> Result.andThen (\( nextEqIdx, b1 ) -> go rest nextExpr nextEqIdx b1)
+        -- Orient variable equations toward their definitions, and
+        -- composite atoms toward simpler terms. Each hypothesis is used
+        -- at most once. Revisit earlier equations after a substitution.
+        orient left right =
+            case ( left, right ) of
+                ( EVar v, _ ) ->
+                    if Set.member v (Elm.freeVars right) then
+                        ( right, left, True )
 
                     else
-                        go rest curExpr curEqIdx bAcc
+                        ( left, right, False )
+
+                ( _, EVar v ) ->
+                    if Set.member v (Elm.freeVars left) then
+                        ( left, right, False )
+
+                    else
+                        ( right, left, True )
+
+                _ ->
+                    if String.length (Elm.structuralKey left) < String.length (Elm.structuralKey right) then
+                        ( right, left, True )
+
+                    else
+                        ( left, right, False )
+
+        go pending skipped current idx builder =
+            case pending of
+                [] ->
+                    Ok ( idx, current, builder )
+
+                (( FEq a b, proof ) as equation) :: rest ->
+                    let
+                        ( lhs, rhs, flip ) =
+                            orient a b
+                    in
+                    if lhs == rhs || not (containsExpr lhs current) then
+                        go rest (equation :: skipped) current idx builder
+
+                    else
+                        let
+                            marker =
+                                freshIdent (Set.union (Elm.freeVars startExpr) (Elm.freeVars current)) "$e"
+
+                            abstract =
+                                replaceExprInExpr lhs (EVar marker) current
+
+                            template =
+                                FEq startExpr abstract
+
+                            next =
+                                Elm.subst marker rhs abstract
+
+                            direction =
+                                if flip then
+                                    emitChecked (NSym proof) builder
+
+                                else
+                                    Ok ( proof, builder )
+                        in
+                        if abstract == current || not (Elm.withinTermBudget next) then
+                            go rest skipped current idx builder
+
+                        else
+                            case direction |> Result.andThen (\( i, acc ) -> emitChecked (NSubst marker template i idx) acc) of
+                                Ok ( nextIdx, more ) ->
+                                    go (List.reverse skipped ++ rest) [] next nextIdx more
+
+                                Err _ ->
+                                    go rest skipped current idx builder
 
                 _ :: rest ->
-                    go rest curExpr curEqIdx bAcc
+                    go rest skipped current idx builder
     in
     emitChecked (NRefl startExpr) b0
-        |> Result.andThen (\( reflIdx, b1 ) -> go hyps startExpr reflIdx b1)
+        |> Result.andThen (\( reflIdx, b1 ) -> go hyps [] startExpr reflIdx b1)
 
 
 {-| Canonical certified normalizer for integer sums & subtractions:
@@ -5777,33 +5713,59 @@ using ONLY `AxAddZeroRight`, `AxAddZeroLeft`, `AxAddComm`, `AxAddAssoc`,
 -}
 emitNormalizeLinear : Expr -> Builder -> Result ProofError ( Int, Expr, Builder )
 emitNormalizeLinear expr b0 =
+    let
+        atom () =
+            emitChecked (NRefl expr) b0 |> Result.map (\( i, b ) -> ( i, expr, b ))
+    in
     case expr of
         EPrim PAdd [ EPrim PSub [ x, y ], z ] ->
             if y == z then
-                -- `(x - y) + y == x` directly via AxSubAdd!
-                emitChecked (NIntAxiom (AxSubAdd x y)) b0
-                    |> Result.andThen
-                        (\( axIdx, b1 ) ->
-                            emitNormalizeLinear x b1
-                                |> Result.andThen (\( xEq, xNorm, b2 ) -> emitChecked (NTrans axIdx xEq) b2 |> Result.map (\( t, b3 ) -> ( t, xNorm, b3 )))
-                        )
+                emitChecked (NIntAxiom (AxSubAdd x y)) b0 |> Result.andThen (continueNormalization x)
 
             else
                 emitNormalizeAdd (EPrim PSub [ x, y ]) z b0
 
+        EPrim PAdd [ y, EPrim PSub [ x, z ] ] ->
+            if y == z then
+                emitChecked (NIntAxiom (AxAddComm y (EPrim PSub [ x, z ]))) b0
+                    |> Result.andThen
+                        (\( i, b ) ->
+                            emitChecked (NIntAxiom (AxSubAdd x y)) b
+                                |> Result.andThen (\( j, next ) -> emitChecked (NTrans i j) next)
+                        )
+                    |> Result.andThen (continueNormalization x)
+
+            else
+                emitNormalizeAdd y (EPrim PSub [ x, z ]) b0
+
         EPrim PAdd [ a, b ] ->
             emitNormalizeAdd a b b0
 
-        EPrim PSub [ a, b ] ->
-            if a == b then
-                emitChecked (NIntAxiom (AxSubSelf a)) b0
-                    |> Result.map (\( idx, b1 ) -> ( idx, EInt 0, b1 ))
+        EPrim PSub [ EPrim PAdd [ x, y ], z ] ->
+            if y == z then
+                emitChecked (NIntAxiom (AxAddSub x y)) b0 |> Result.andThen (continueNormalization x)
 
             else
-                emitChecked (NRefl expr) b0 |> Result.map (\( idx, b1 ) -> ( idx, expr, b1 ))
+                atom ()
+
+        EPrim PSub [ a, b ] ->
+            if a == b then
+                emitChecked (NIntAxiom (AxSubSelf a)) b0 |> Result.map (\( i, next ) -> ( i, EInt 0, next ))
+
+            else
+                atom ()
 
         _ ->
-            emitChecked (NRefl expr) b0 |> Result.map (\( idx, b1 ) -> ( idx, expr, b1 ))
+            atom ()
+
+
+continueNormalization : Expr -> ( Int, Builder ) -> Result ProofError ( Int, Expr, Builder )
+continueNormalization x ( i, b ) =
+    emitNormalizeLinear x b
+        |> Result.andThen
+            (\( j, normalized, next ) ->
+                emitChecked (NTrans i j) next |> Result.map (\( k, out ) -> ( k, normalized, out ))
+            )
 
 
 emitNormalizeAdd : Expr -> Expr -> Builder -> Result ProofError ( Int, Expr, Builder )
@@ -5814,7 +5776,7 @@ emitNormalizeAdd a b b0 =
                 emitNormalizeLinear b b1
                     |> Result.andThen
                         (\( eqB, nb, b2 ) ->
-                            emitCongAdd eqA eqB a na b nb b2
+                            emitCongAdd eqA eqB a na b b2
                                 |> Result.andThen
                                     (\( congIdx, b3 ) ->
                                         emitMergeNormalizedSums na nb b3
@@ -5828,8 +5790,8 @@ emitNormalizeAdd a b b0 =
             )
 
 
-emitCongAdd : Int -> Int -> Expr -> Expr -> Expr -> Expr -> Builder -> Result ProofError ( Int, Builder )
-emitCongAdd eqA eqB a na b nb b0 =
+emitCongAdd : Int -> Int -> Expr -> Expr -> Expr -> Builder -> Result ProofError ( Int, Builder )
+emitCongAdd eqA eqB a na b b0 =
     emitChecked (NRefl (EPrim PAdd [ a, b ])) b0
         |> Result.andThen
             (\( r0, b1 ) ->
@@ -5869,7 +5831,7 @@ emitMergeNormalizedSums s1 s2 b0 =
                             |> Result.andThen
                                 (\( restEq, restNorm, b2 ) ->
                                     emitChecked (NRefl h) b2
-                                        |> Result.andThen (\( rh, b3 ) -> emitCongAdd rh restEq h h (EPrim PAdd [ t, s2 ]) restNorm b3)
+                                        |> Result.andThen (\( rh, b3 ) -> emitCongAdd rh restEq h h (EPrim PAdd [ t, s2 ]) b3)
                                         |> Result.andThen (\( step1, b4 ) -> emitChecked (NTrans assocIdx step1) b4)
                                         |> Result.andThen
                                             (\( step2, b5 ) ->
@@ -5897,7 +5859,7 @@ emitInsertNormalized elem target b0 =
 
         ( EPrim PSub [ x, EInt k ], EInt m ) ->
             if k == m then
-                emitChecked (NIntAxiom (AxSubAdd x (EInt k))) b0 |> Result.map (\( i, b1 ) -> ( i, x, b1 ))
+                emitChecked (NIntAxiom (AxSubAdd x (EInt k))) b0 |> Result.andThen (continueNormalization x)
 
             else
                 emitChecked (NRefl (EPrim PAdd [ elem, target ])) b0 |> Result.map (\( i, b1 ) -> ( i, EPrim PAdd [ elem, target ], b1 ))
@@ -5906,7 +5868,7 @@ emitInsertNormalized elem target b0 =
             if k == m then
                 emitChecked (NIntAxiom (AxAddComm (EInt m) (EPrim PSub [ x, EInt k ]))) b0
                     |> Result.andThen (\( cIdx, b1 ) -> emitChecked (NIntAxiom (AxSubAdd x (EInt k))) b1 |> Result.andThen (\( sIdx, b2 ) -> emitChecked (NTrans cIdx sIdx) b2))
-                    |> Result.map (\( i, b3 ) -> ( i, x, b3 ))
+                    |> Result.andThen (continueNormalization x)
 
             else
                 emitChecked (NIntAxiom (AxAddComm elem target)) b0 |> Result.map (\( i, b1 ) -> ( i, EPrim PAdd [ target, elem ], b1 ))
@@ -5922,7 +5884,7 @@ emitInsertNormalized elem target b0 =
                     |> Result.andThen
                         (\( revAssoc, b2 ) ->
                             emitChecked (NIntAxiom (AxAddComm elem h)) b2
-                                |> Result.andThen (\( comm, b3 ) -> emitChecked (NRefl t) b3 |> Result.andThen (\( rt, b4 ) -> emitCongAdd comm rt (EPrim PAdd [ elem, h ]) (EPrim PAdd [ h, elem ]) t t b4))
+                                |> Result.andThen (\( comm, b3 ) -> emitChecked (NRefl t) b3 |> Result.andThen (\( rt, b4 ) -> emitCongAdd comm rt (EPrim PAdd [ elem, h ]) (EPrim PAdd [ h, elem ]) t b4))
                                 |> Result.andThen (\( s1, b5 ) -> emitChecked (NTrans revAssoc s1) b5)
                                 |> Result.andThen
                                     (\( s2, b6 ) ->
@@ -5934,7 +5896,7 @@ emitInsertNormalized elem target b0 =
                                                         |> Result.andThen
                                                             (\( recEq, recExpr, b9 ) ->
                                                                 emitChecked (NRefl h) b9
-                                                                    |> Result.andThen (\( rh, b10 ) -> emitCongAdd rh recEq h h (EPrim PAdd [ elem, t ]) recExpr b10)
+                                                                    |> Result.andThen (\( rh, b10 ) -> emitCongAdd rh recEq h h (EPrim PAdd [ elem, t ]) b10)
                                                                     |> Result.andThen (\( finStep, b11 ) -> emitChecked (NTrans swapped finStep) b11)
                                                                     |> Result.map (\( fin, b12 ) -> ( fin, EPrim PAdd [ h, recExpr ], b12 ))
                                                             )
@@ -5966,7 +5928,7 @@ compareAtom a b =
             LT
 
         _ ->
-            compare (Elm.exprToString a) (Elm.exprToString b)
+            compare (Elm.structuralKey a) (Elm.structuralKey b)
 
 
 splitLinearSum : Expr -> ( List Expr, Int )
@@ -5992,7 +5954,44 @@ splitLinearSum expr =
 
 
 emitLinearEq : ProofCtx -> Expr -> Expr -> Builder -> Result ProofError ( Int, Builder )
-emitLinearEq _ a b b0 =
+emitLinearEq ctx a b b0 =
+    let
+        rewrite () =
+            rewriteExprWithEqHyps ctx.hyps a b0
+                |> Result.andThen
+                    (\( ia, x, b1 ) ->
+                        rewriteExprWithEqHyps ctx.hyps b b1
+                            |> Result.andThen
+                                (\( ib, y, b2 ) ->
+                                    normalizeEquality x y b2
+                                        |> Result.andThen (\( mid, b3 ) -> emitChecked (NTrans ia mid) b3)
+                                        |> Result.andThen
+                                            (\( lhs, b4 ) ->
+                                                emitChecked (NSym ib) b4
+                                                    |> Result.andThen (\( rhs, b5 ) -> emitChecked (NTrans lhs rhs) b5)
+                                            )
+                                )
+                    )
+    in
+    case findHyp (FEq a b) ctx.hyps of
+        Just idx ->
+            Ok ( idx, b0 )
+
+        Nothing ->
+            case findHyp (FEq b a) ctx.hyps of
+                Just idx ->
+                    emitChecked (NSym idx) b0
+
+                Nothing ->
+                    if List.isEmpty ctx.hyps || a == b then
+                        normalizeEquality a b b0
+
+                    else
+                        rewrite () |> resultOrElse (\() -> normalizeEquality a b b0)
+
+
+normalizeEquality : Expr -> Expr -> Builder -> Result ProofError ( Int, Builder )
+normalizeEquality a b b0 =
     if a == b then
         emitChecked (NRefl a) b0
 
@@ -6037,308 +6036,123 @@ emitLinearEq _ a b b0 =
 -- PASS 3: `requires` CALL-SITE CONTRACT CHECKING
 
 
-type alias RequiresSpec =
-    { modName : String
-    , declName : String
-    , targetFunc : String
-    , paramNames : List String
-    , predicate : Expr
-    }
-
-
-processRequires :
-    { requireSpec : Bool }
-    -> Program
-    -> Dict String VerifiedLemma
-    -> List ( String, LowerEnv, List Function )
-    -> List RawProofDecl
-    -> List ProofResult
-processRequires opts prog lemmas _ proofDecls =
+processRequires : Options -> Program -> Dict String VerifiedLemma -> List RawProofDecl -> List ProofResult
+processRequires opts prog lemmas decls =
     let
         specs =
-            List.filterMap (extractRequiresSpec prog) proofDecls
+            List.filterMap (extractTarget "requires" prog) decls
 
-        specsByTarget =
-            List.foldl (\sp acc -> Dict.insert sp.targetFunc sp acc) Dict.empty specs
+        add item conditions =
+            case item of
+                Err _ ->
+                    conditions
+
+                Ok spec ->
+                    Dict.update spec.targetFunc
+                        (\old -> Just (FEq spec.predicate (EBool True) :: Maybe.withDefault [] old))
+                        conditions
+
+        byTarget =
+            List.foldr add Dict.empty specs
+
+        verify item =
+            case item of
+                Err failure ->
+                    [ failure ]
+
+                Ok spec ->
+                    checkRequiresSpec opts prog lemmas byTarget spec
     in
-    List.concatMap (checkRequiresSpec opts prog lemmas specsByTarget) specs
+    List.concatMap verify specs
 
 
-extractRequiresSpec : Program -> RawProofDecl -> Maybe RequiresSpec
-extractRequiresSpec prog decl =
+checkRequiresSpec : Options -> Program -> Dict String VerifiedLemma -> Dict String (List Formula) -> Target -> List ProofResult
+checkRequiresSpec opts prog lemmas contracts spec =
     let
-        impl =
-            Node.value decl.func.declaration
+        callers =
+            Dict.values prog.funcs
+                |> List.filter (\fn -> not (Dict.member fn.name Elm.preludeProgram.funcs || String.contains ".$let_" fn.name))
 
-        declName =
-            Node.value impl.name
-    in
-    case matchProofCall decl.env "requires" (Node.value impl.expression) of
-        Just [ condNode, callNode ] ->
+        sites caller =
             let
-                envWithParams =
-                    setLocals (Set.fromList decl.paramNames) decl.env
+                preconditions =
+                    Dict.get caller.name contracts |> Maybe.withDefault []
 
-                ( condExpr, _ ) =
-                    lowerExpr envWithParams condNode
+                types =
+                    Spec.functionParams prog caller
 
-                ( callExpr, _ ) =
-                    lowerExpr envWithParams callNode
-
-                ( headExpr, callArgs ) =
-                    unrollApp callExpr
-            in
-            case headExpr of
-                EVar targetFuncName ->
-                    case Dict.get targetFuncName prog.funcs of
-                        Just targetFunc ->
-                            let
-                                pairs =
-                                    List.map2
-                                        (\arg p ->
-                                            case arg of
-                                                EVar v ->
-                                                    Just ( v, EVar p )
-
-                                                _ ->
-                                                    Nothing
-                                        )
-                                        callArgs
-                                        targetFunc.params
-                                        |> List.filterMap identity
-                            in
-                            Just
-                                { modName = decl.modName
-                                , declName = declName
-                                , targetFunc = targetFuncName
-                                , paramNames = targetFunc.params
-                                , predicate = Elm.substMany pairs condExpr
-                                }
-
-                        Nothing ->
-                            Nothing
-
-                _ ->
-                    Nothing
-
-        _ ->
-            Nothing
-
-
-checkRequiresSpec :
-    { requireSpec : Bool }
-    -> Program
-    -> Dict String VerifiedLemma
-    -> Dict String RequiresSpec
-    -> RequiresSpec
-    -> List ProofResult
-checkRequiresSpec opts prog lemmas specsByTarget spec =
-    let
-        appFuncs =
-            Dict.toList prog.funcs
-                |> List.filter (\( fname, _ ) -> not (Dict.member fname Elm.preludeProgram.funcs))
-
-        obligations =
-            List.concatMap
-                (\( callerName, callerDecl ) ->
+                at ( extras, guards, args ) =
                     let
-                        callerPrecond =
-                            Dict.get callerName specsByTarget
-                                |> Maybe.map (\sp -> [ FEq sp.predicate (EBool True) ])
-                                |> Maybe.withDefault []
+                        predicate =
+                            Elm.substMany (List.map2 Tuple.pair spec.paramNames args) spec.predicate
 
-                        sites =
-                            collectFunctionCallSites spec.targetFunc (List.length spec.paramNames) (Set.fromList callerDecl.params) [] callerPrecond callerDecl.body
+                        body =
+                            List.foldr FImplies (FEq predicate (EBool True)) guards
+
+                        params =
+                            caller.params ++ extras
+
+                        inferred =
+                            Spec.checkFormula prog [ types ] body |> Result.withDefault Dict.empty
                     in
-                    List.map
-                        (\( extraVars, conds, callArgs ) ->
-                            let
-                                predAtCall =
-                                    Elm.substMany (List.map2 Tuple.pair spec.paramNames callArgs) spec.predicate
-
-                                bodyF =
-                                    List.foldr FImplies (FEq predAtCall (EBool True)) conds
-
-                                fullF =
-                                    List.foldr FForAll bodyF (callerDecl.params ++ extraVars)
-                            in
-                            ( callerName, fullF )
-                        )
-                        sites
-                )
-                appFuncs
-    in
-    if List.isEmpty obligations then
-        [ { moduleName = spec.modName
-          , name = spec.declName
-          , kind = "requires"
-          , goal = spec.targetFunc ++ " requires " ++ Elm.exprToString spec.predicate ++ " (0 app call sites)"
-          , passed = True
-          , specVerified = opts.requireSpec
-          , certificate = Nothing
-          , nodeCount = 0
-          , specStepCount = 0
-          , message = "Contract registered (no external call sites in app modules)"
-          }
-        ]
-
-    else
-        List.indexedMap
-            (\idx ( callerName, goal ) ->
-                let
-                    ctx =
-                        { prog = prog
-                        , lemmas = lemmas
-                        , hyps = []
-                        , paramTypes = Dict.empty
-                        , selfName = ""
-                        , selfParams = []
-                        , ihVar = Nothing
-                        , ihFormula = Nothing
-                        }
-
-                    siteLabel =
-                        spec.declName ++ " @ " ++ callerName ++ "#" ++ String.fromInt (idx + 1)
-                in
-                case runGoalProof prog goal (proveFormulaAuto 2 ctx goal) of
-                    Err err ->
-                        failResult spec.modName
-                            siteLabel
-                            "requires"
-                            (Spec.formulaToString goal)
-                            ("Caller `" ++ callerName ++ "` may violate `requires` precondition of `" ++ spec.targetFunc ++ "`: " ++ errorToString err)
-
-                    Ok cert ->
-                        if not (Check.accept prog goal cert) then
-                            failResult spec.modName siteLabel "requires" (Spec.formulaToString goal) "Check.accept rejected requires certificate"
-
-                        else if opts.requireSpec then
-                            case Check.expandToSpec prog cert |> Maybe.andThen (\s -> Spec.replaySteps prog s |> Maybe.map (\t -> ( t, List.length s ))) of
-                                Just ( thm, sCount ) ->
-                                    if List.isEmpty (Spec.assumptionsOf thm) && Spec.conclusionOf thm == goal then
-                                        { moduleName = spec.modName
-                                        , name = siteLabel
-                                        , kind = "requires"
-                                        , goal = Spec.formulaToString goal
-                                        , passed = True
-                                        , specVerified = True
-                                        , certificate = Just cert
-                                        , nodeCount = List.length cert.nodes
-                                        , specStepCount = sCount
-                                        , message = "Call site in `" ++ callerName ++ "` verified by Check.accept + Spec.replaySteps"
-                                        }
-
-                                    else
-                                        failResult spec.modName siteLabel "requires" (Spec.formulaToString goal) "Spec theorem mismatch"
-
-                                Nothing ->
-                                    failResult spec.modName siteLabel "requires" (Spec.formulaToString goal) "Spec.replaySteps failed"
-
-                        else
-                            { moduleName = spec.modName
-                            , name = siteLabel
-                            , kind = "requires"
-                            , goal = Spec.formulaToString goal
-                            , passed = True
-                            , specVerified = False
-                            , certificate = Just cert
-                            , nodeCount = List.length cert.nodes
-                            , specStepCount = 0
-                            , message = "Call site in `" ++ callerName ++ "` verified by Check.accept"
-                            }
-            )
-            obligations
-
-
-collectFunctionCallSites :
-    String
-    -> Int
-    -> Set String
-    -> List String
-    -> List Formula
-    -> Expr
-    -> List ( List String, List Formula, List Expr )
-collectFunctionCallSites target arity avoid extraVars conds expr =
-    let
-        go =
-            collectFunctionCallSites target arity avoid extraVars conds
-    in
-    case expr of
-        ECtor _ args ->
-            List.concatMap go args
-
-        ERecord fields ->
-            List.concatMap (\( _, v ) -> go v) fields
-
-        EAccess r _ ->
-            go r
-
-        EUpdate r fields ->
-            go r ++ List.concatMap (\( _, v ) -> go v) fields
-
-        ELam x body ->
-            collectFunctionCallSites target arity (Set.insert x avoid) (extraVars ++ [ x ]) conds body
-
-        ELet x rhs body ->
-            go rhs
-                ++ collectFunctionCallSites target arity (Set.insert x avoid) (extraVars ++ [ x ]) (conds ++ [ FEq (EVar x) rhs ]) body
-
-        EIf c t f ->
-            go c
-                ++ collectFunctionCallSites target arity avoid extraVars (conds ++ [ FEq c (EBool True) ]) t
-                ++ collectFunctionCallSites target arity avoid extraVars (conds ++ [ FEq c (EBool False) ]) f
-
-        ECase scrut arms ->
-            go scrut
-                ++ List.concatMap
-                    (\( pat, body ) ->
-                        let
-                            ( patExpr, patVars ) =
-                                lowerPatternToExpr pat
-                        in
-                        collectFunctionCallSites target
-                            arity
-                            (Set.union avoid (Set.fromList patVars))
-                            (extraVars ++ patVars)
-                            (conds ++ [ FEq scrut patExpr ])
-                            body
-                    )
-                    arms
-
-        EPrim PAnd [ a, b ] ->
-            go a ++ collectFunctionCallSites target arity avoid extraVars (conds ++ [ FEq a (EBool True) ]) b
-
-        EPrim POr [ a, b ] ->
-            go a ++ collectFunctionCallSites target arity avoid extraVars (conds ++ [ FEq a (EBool False) ]) b
-
-        EPrim _ args ->
-            List.concatMap go args
-
-        EApp _ _ ->
-            let
-                ( head, args ) =
-                    unrollApp expr
-
-                nested =
-                    List.concatMap go args
+                    Ok ( caller.name, Dict.union types inferred, Spec.bindAll prog types params body )
             in
-            case head of
-                EVar fname ->
-                    if fname == target && List.length args >= arity then
-                        ( extraVars, conds, List.take arity args ) :: nested
+            case Spec.contractSites prog spec.targetFunc (List.length spec.paramNames) caller preconditions of
+                Nothing ->
+                    [ Err caller.name ]
 
-                    else
-                        nested
+                Just calls ->
+                    List.map at calls
 
-                _ ->
-                    go head ++ nested
+        check i site =
+            let
+                label caller =
+                    spec.declName ++ " @ " ++ caller ++ "#" ++ String.fromInt (i + 1)
 
-        _ ->
-            []
+                fail caller goal error =
+                    failResult spec.modName
+                        (label caller)
+                        "requires"
+                        goal
+                        ("Caller " ++ caller ++ " may violate requires precondition of " ++ spec.targetFunc ++ ": " ++ error)
+            in
+            case site of
+                Err caller ->
+                    fail caller "" "Cannot certify an escaping or partially applied protected function"
+
+                Ok ( caller, types, goal ) ->
+                    let
+                        initial =
+                            emptyCtx prog
+
+                        ctx =
+                            { initial | lemmas = lemmas, paramTypes = types }
+                    in
+                    case
+                        verifyObligation opts
+                            prog
+                            spec.modName
+                            (label caller)
+                            "requires"
+                            goal
+                            (\() -> runGoalProof prog goal (proveFormulaAuto 2 ctx goal))
+                    of
+                        Ok evidence ->
+                            evidence.result
+
+                        Err error ->
+                            fail caller (Spec.formulaToString goal) error
+    in
+    case List.concatMap sites callers of
+        [] ->
+            [ registration spec.modName spec.declName (spec.targetFunc ++ " requires " ++ Elm.exprToString spec.predicate) ]
+
+        obligations ->
+            List.indexedMap check obligations
 
 
 
--- BUILDER & LOW-LEVEL UTILITIES
+-- CERTIFICATE CONSTRUCTION
 
 
 emptyBuilder : Program -> Builder
@@ -6347,6 +6161,8 @@ emptyBuilder prog =
     , nodes = []
     , facts = Array.empty
     , lemmaCache = Dict.empty
+    , imports = Dict.empty
+    , origins = Dict.empty
     }
 
 
@@ -6358,22 +6174,23 @@ emptyCtx prog =
     , paramTypes = Dict.empty
     , selfName = ""
     , selfParams = []
-    , ihVar = Nothing
-    , ihFormula = Nothing
+    , recursive = []
+    , decided = Set.empty
+    , witnessBudget = 4096
     }
 
 
-runGoalProof : Program -> Formula -> (Builder -> Result ProofError ( Int, Builder )) -> Result ProofError Certificate
+runGoalProof : Program -> Formula -> (Builder -> Result ProofError ( Int, Builder )) -> Result ProofError Draft
 runGoalProof prog goal runner =
     runner (emptyBuilder prog)
-        |> Result.map (\pair -> { goal = goal, nodes = List.reverse (Tuple.second pair).nodes })
+        |> Result.map (\( last, b ) -> Draft { goal = goal, nodes = List.take (last + 1) (List.reverse b.nodes) } b.origins)
 
 
 emitChecked : CertNode -> Builder -> Result ProofError ( Int, Builder )
 emitChecked node b =
     case Check.checkNode b.prog b.facts node of
         Nothing ->
-            Err (Failure "Check.checkNode rejected emitted certificate node")
+            Err (Failure ("Kernel rejected node " ++ String.fromInt (Array.length b.facts) ++ " (" ++ Check.describeNode node ++ ")"))
 
         Just fact ->
             let
@@ -6402,7 +6219,7 @@ emitComputeEq maxFuel lhs rhs b0 =
             ( fuelR, rEnd ) =
                 reduceToNormal b0.prog maxFuel rhs
         in
-        if lEnd == rEnd then
+        if Elm.equivalent lEnd rEnd then
             emitChecked (NCompute fuelL fuelR lhs rhs) b0
 
         else
@@ -6411,7 +6228,7 @@ emitComputeEq maxFuel lhs rhs b0 =
                 ( Ok ( eqL, lFin, b1 ), _ ) ->
                     case emitSimplifySelfEqs maxFuel rhs b1 of
                         Ok ( eqR, rFin, b2 ) ->
-                            if lFin == rFin then
+                            if Elm.equivalent lFin rFin then
                                 emitChecked (NSym eqR) b2
                                     |> Result.andThen (\( symR, b3 ) -> emitChecked (NTrans eqL symR) b3)
 
@@ -6544,7 +6361,7 @@ findSelfEqSubterm expr =
         EApp f a ->
             findSelfEqSubterm f |> maybeOrElse (\() -> findSelfEqSubterm a)
 
-        ELet _ rhs b ->
+        ELet _ _ rhs b ->
             findSelfEqSubterm rhs |> maybeOrElse (\() -> findSelfEqSubterm b)
 
         EIf c t f ->
@@ -6588,7 +6405,7 @@ findAddSubSubterm expr =
         EApp f a ->
             findAddSubSubterm f |> maybeOrElse (\() -> findAddSubSubterm a)
 
-        ELet _ rhs b ->
+        ELet _ _ rhs b ->
             findAddSubSubterm rhs |> maybeOrElse (\() -> findAddSubSubterm b)
 
         EIf c t f ->
@@ -6606,14 +6423,18 @@ findAddSubSubterm expr =
 
 emitEvalChain : Int -> Expr -> Expr -> Builder -> Result ProofError ( Int, Builder )
 emitEvalChain maxFuel start target b0 =
-    if start == target then
+    if not (Elm.isValue b0.prog target) then
+        Err (Failure "Evaluation requires a final value")
+
+    else if start == target then
         emitChecked (NEvalRefl start) b0
+            |> Result.andThen (\( i, b ) -> emitChecked (NFinish i) b)
 
     else
         let
             go remaining cur curIdx bAcc =
                 if cur == target then
-                    Ok ( curIdx, bAcc )
+                    emitChecked (NFinish curIdx) bAcc
 
                 else if remaining <= 0 then
                     Err (Failure ("Evaluation did not reach `" ++ Elm.exprToString target ++ "` within fuel (stopped at `" ++ Elm.exprToString cur ++ "`)"))
@@ -6684,43 +6505,72 @@ unrollApp expr =
 
 containsExpr : Expr -> Expr -> Bool
 containsExpr needle hay =
-    if needle == hay then
-        True
+    let
+        free =
+            Elm.freeVars needle
 
-    else
-        case hay of
-            ECtor _ args ->
-                List.any (containsExpr needle) args
+        under x body =
+            not (Set.member x free) && go body
 
-            ERecord fs ->
-                List.any (\( _, v ) -> containsExpr needle v) fs
+        inList xs =
+            if xs == needle then
+                True
 
-            EAccess r _ ->
-                containsExpr needle r
+            else
+                case xs of
+                    ECtor "::" [ h, tail ] ->
+                        if go h then
+                            True
 
-            EUpdate r fs ->
-                containsExpr needle r || List.any (\( _, v ) -> containsExpr needle v) fs
+                        else
+                            inList tail
 
-            ELam _ b ->
-                containsExpr needle b
+                    _ ->
+                        go xs
 
-            EApp f a ->
-                containsExpr needle f || containsExpr needle a
+        go expr =
+            if expr == needle then
+                True
 
-            ELet _ rhs b ->
-                containsExpr needle rhs || containsExpr needle b
+            else
+                case expr of
+                    ECtor "::" [ _, _ ] ->
+                        inList expr
 
-            EIf c t f ->
-                containsExpr needle c || containsExpr needle t || containsExpr needle f
+                    ECtor _ args ->
+                        List.any go args
 
-            ECase s arms ->
-                containsExpr needle s || List.any (\( _, b ) -> containsExpr needle b) arms
+                    ERecord fs ->
+                        List.any (Tuple.second >> go) fs
 
-            EPrim _ args ->
-                List.any (containsExpr needle) args
+                    EAccess r _ ->
+                        go r
 
-            _ ->
-                False
+                    EUpdate r fs ->
+                        go r || List.any (Tuple.second >> go) fs
+
+                    ELam x b ->
+                        under x b
+
+                    EApp f a ->
+                        go f || go a
+
+                    ELet x _ rhs b ->
+                        go rhs || under x b
+
+                    EIf c t f ->
+                        go c || go t || go f
+
+                    ECase s arms ->
+                        go s || List.any (\( p, b ) -> Set.isEmpty (Set.intersect free (Elm.patternVars p)) && go b) arms
+
+                    EPrim _ args ->
+                        List.any go args
+
+                    _ ->
+                        False
+    in
+    go hay
 
 
 containsExprInFormula : Expr -> Formula -> Bool
@@ -6728,6 +6578,9 @@ containsExprInFormula needle formula =
     case formula of
         FEq a b ->
             containsExpr needle a || containsExpr needle b
+
+        FReach _ _ ->
+            False
 
         FEval a b ->
             containsExpr needle a || containsExpr needle b
@@ -6756,43 +6609,91 @@ containsExprInFormula needle formula =
 
 replaceExprInExpr : Expr -> Expr -> Expr -> Expr
 replaceExprInExpr needle rep expr =
-    if expr == needle then
-        rep
+    let
+        -- Abstract the free occurrences first. The shared substitution
+        -- routine then freshens binders that might capture the replacement.
+        free =
+            Elm.freeVars needle
+
+        marker =
+            freshIdent (Set.union free (Elm.freeVars expr)) "$replace"
+
+        under x b =
+            if Set.member x free then
+                b
+
+            else
+                go b
+
+        inList reversed xs =
+            if xs == needle then
+                Elm.listFrom (List.reverse reversed) (EVar marker)
+
+            else
+                case xs of
+                    ECtor "::" [ h, tail ] ->
+                        inList (go h :: reversed) tail
+
+                    _ ->
+                        Elm.listFrom (List.reverse reversed) (go xs)
+
+        arm ( p, b ) =
+            if Set.isEmpty (Set.intersect free (Elm.patternVars p)) then
+                ( p, go b )
+
+            else
+                ( p, b )
+
+        go current =
+            if current == needle then
+                EVar marker
+
+            else
+                case current of
+                    ECtor "::" [ _, _ ] ->
+                        inList [] current
+
+                    ECtor c args ->
+                        ECtor c (List.map go args)
+
+                    ERecord fs ->
+                        ERecord (List.map (Tuple.mapSecond go) fs)
+
+                    EAccess r f ->
+                        EAccess (go r) f
+
+                    EUpdate r fs ->
+                        EUpdate (go r) (List.map (Tuple.mapSecond go) fs)
+
+                    ELam x b ->
+                        ELam x (under x b)
+
+                    EApp f a ->
+                        EApp (go f) (go a)
+
+                    ELet x signature rhs b ->
+                        ELet x signature (go rhs) (under x b)
+
+                    EIf c t f ->
+                        EIf (go c) (go t) (go f)
+
+                    ECase s arms ->
+                        ECase (go s) (List.map arm arms)
+
+                    EPrim op args ->
+                        EPrim op (List.map go args)
+
+                    _ ->
+                        current
+
+        template =
+            go expr
+    in
+    if template == expr then
+        expr
 
     else
-        case expr of
-            ECtor c args ->
-                ECtor c (List.map (replaceExprInExpr needle rep) args)
-
-            ERecord fs ->
-                ERecord (List.map (\( k, v ) -> ( k, replaceExprInExpr needle rep v )) fs)
-
-            EAccess r f ->
-                EAccess (replaceExprInExpr needle rep r) f
-
-            EUpdate r fs ->
-                EUpdate (replaceExprInExpr needle rep r) (List.map (\( k, v ) -> ( k, replaceExprInExpr needle rep v )) fs)
-
-            ELam x b ->
-                ELam x (replaceExprInExpr needle rep b)
-
-            EApp f a ->
-                EApp (replaceExprInExpr needle rep f) (replaceExprInExpr needle rep a)
-
-            ELet x rhs b ->
-                ELet x (replaceExprInExpr needle rep rhs) (replaceExprInExpr needle rep b)
-
-            EIf c t f ->
-                EIf (replaceExprInExpr needle rep c) (replaceExprInExpr needle rep t) (replaceExprInExpr needle rep f)
-
-            ECase s arms ->
-                ECase (replaceExprInExpr needle rep s) (List.map (\( p, b ) -> ( p, replaceExprInExpr needle rep b )) arms)
-
-            EPrim op args ->
-                EPrim op (List.map (replaceExprInExpr needle rep) args)
-
-            _ ->
-                expr
+        Elm.subst marker rep template
 
 
 replaceExprInFormula : Expr -> Expr -> Formula -> Formula
@@ -6806,6 +6707,9 @@ replaceExprInFormula needle rep formula =
 
         FEq a b ->
             FEq (replaceExprInExpr needle rep a) (replaceExprInExpr needle rep b)
+
+        FReach _ _ ->
+            formula
 
         FEval a b ->
             FEval (replaceExprInExpr needle rep a) (replaceExprInExpr needle rep b)
@@ -6823,10 +6727,18 @@ replaceExprInFormula needle rep formula =
             FImplies (replaceExprInFormula needle rep p) (replaceExprInFormula needle rep q)
 
         FForAll x p ->
-            FForAll x (replaceExprInFormula needle rep p)
+            if Set.member x.name (Elm.freeVars needle) then
+                formula
+
+            else
+                FForAll x (replaceExprInFormula needle rep p)
 
         FExists x p ->
-            FExists x (replaceExprInFormula needle rep p)
+            if Set.member x.name (Elm.freeVars needle) then
+                formula
+
+            else
+                FExists x (replaceExprInFormula needle rep p)
 
 
 findHyp : Formula -> List ( Formula, Int ) -> Maybe Int
@@ -6919,11 +6831,6 @@ errorToString err =
                 ++ hypText
 
 
-shortName : String -> String
-shortName full =
-    String.split "." full |> List.reverse |> List.head |> Maybe.withDefault full
-
-
 freshIdent : Set String -> String -> String
 freshIdent avoid base =
     let
@@ -6957,24 +6864,6 @@ dedupStrings xs =
         )
         []
         xs
-
-
-listAt : Int -> List a -> Maybe a
-listAt n xs =
-    if n < 0 then
-        Nothing
-
-    else
-        case xs of
-            [] ->
-                Nothing
-
-            x :: rest ->
-                if n == 0 then
-                    Just x
-
-                else
-                    listAt (n - 1) rest
 
 
 maybeOrElse : (() -> Maybe a) -> Maybe a -> Maybe a

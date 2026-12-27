@@ -1,451 +1,582 @@
-module CheckProof exposing
-    ( acceptComputeStepSound
-    , acceptReflSound
-    , acceptRejectsEmpty
-    , acceptRejectsGoalMismatch
-    , acceptSound
-    , acceptTrueIntroSound
-    , acceptTwoStepSound
-    , checkNodeAssume
-    , checkNodeComputeNegative
-    , checkNodeComputeStep
-    , checkNodeComputeZero
-    , checkNodeEvalRefl
-    , checkNodeIntAxiom
-    , checkNodeRefl
-    , checkNodeStepRaw
-    , checkNodeStepTotal
-    , checkNodeTrueIntro
-    , expandReduceLoopTerminates
-    , factsOfLength
-    , factsOfPush
-    , foldNodesEmpty
-    , reduceNonPos
-    , reduceSound
-    , reduceSoundStep
-    , reduceStep
-    , reduceStuck
-    , reduceTerminates
-    , reduceZero
-    , replayReduceNonPos
-    , replayReduceStuck
-    , replayReduceTerminates
-    , replayReduceZero
-    )
+module CheckProof exposing (..)
 
-{-| Self-verification proofs for `Prover.Check` against `Prover.Spec`.
+{-| Theorems about the source of Prover.Check.
 
-This file is ordinary Elm compiled by stock `elm make` and checked by
-`elm-prove self-check`, where EVERY theorem below is expanded into primitive
-`Spec.Rule` steps and replayed through `Spec.step` to produce an opaque
-`Spec.Theorem`.
+An incremental fact is an opaque theorem. Expansion interprets indices in
+a table, and a failed expansion cannot be a derivation. The fold invariant
+below quantifies over the whole incoming state, including failure. The
+acceptance theorem quantifies over all goals and all certificates.
 
 -}
 
 import Array exposing (Array)
-import Proof exposing (Proof, assume, auto, byCases, claim, equal, forAll, impossible, natInduct, refl, rewrite, terminatesBy, use, when)
-import Prover.Check as Check exposing (CertNode(..), Certificate, Fact)
-import Prover.Elm as Elm exposing (Expr(..), Program)
-import Prover.Spec as Spec exposing (Formula(..), IntAxiom, Rule, Theorem)
+import Proof exposing (Proof, auto, byCases, claim, equal, forAll, implies, refl, rewrite, terminatesBy, use)
+import Prover.Check as Check exposing (CertNode(..), Certificate)
+import Prover.Elm as Elm exposing (Binder, Expr, Program)
+import Prover.Spec as Spec exposing (Formula(..), IntAxiom, Rule(..), Theorem)
 
 
-{-|
-
-1.  Measured termination proofs for every non-structural loop in `Prover.Check`,
-    discharged through `Spec.admitMeasured`.
-
--}
-reduceTerminates : Int -> Program -> Expr -> Proof
-reduceTerminates fuel prog expr =
-    terminatesBy (Check.reduce fuel prog expr) fuel
+ticksTerminate : Int -> List () -> Proof
+ticksTerminate remaining acc =
+    terminatesBy (Check.ticks remaining acc) remaining
 
 
-replayReduceTerminates : Int -> Program -> Expr -> Proof
-replayReduceTerminates fuel prog expr =
-    terminatesBy (Check.replayReduce fuel prog expr) fuel
-
-
-expandReduceLoopTerminates : Program -> Int -> Expr -> Int -> List ( Rule, List Int ) -> Int -> Proof
-expandReduceLoopTerminates prog remaining cur startIdx steps curEqIdx =
-    terminatesBy (Check.expandReduceLoop prog remaining cur startIdx steps curEqIdx) remaining
-
-
-{-|
-
-1.  Array / List simulation lemmas for `Check.factsOf` (`Array.map Check.theoremFact`).
-
--}
-factsOfLength : List Theorem -> Proof
-factsOfLength thms =
-    case thms of
-        [] ->
-            claim (equal (List.length (List.map Check.theoremFact [])) (List.length [])) refl
-
-        h :: t ->
-            claim (equal (List.length (List.map Check.theoremFact (h :: t))) (List.length (h :: t)))
-                (rewrite (factsOfLength t) refl)
-
-
-factsOfPush : Theorem -> List Theorem -> Proof
-factsOfPush thm thms =
-    case thms of
-        [] ->
-            claim
-                (equal
-                    (List.map Check.theoremFact (List.append [] [ thm ]))
-                    (List.append (List.map Check.theoremFact []) [ Check.theoremFact thm ])
-                )
-                refl
-
-        h :: t ->
-            claim
-                (equal
-                    (List.map Check.theoremFact (List.append (h :: t) [ thm ]))
-                    (List.append (List.map Check.theoremFact (h :: t)) [ Check.theoremFact thm ])
-                )
-                (rewrite (factsOfPush thm t) auto)
-
-
-{-|
-
-1.  Operational behavior and soundness of `Check.reduce` vs LCF `Check.replayReduce`.
-
--}
 reduceZero : Program -> Expr -> Proof
 reduceZero prog expr =
     claim (equal (Check.reduce 0 prog expr) expr) refl
 
 
-reduceNonPos : Int -> Program -> Expr -> Proof
-reduceNonPos fuel prog expr =
-    when (fuel <= 0)
-        (claim (equal (Check.reduce fuel prog expr) expr) auto)
+reduceStepsZero : Program -> Expr -> Proof
+reduceStepsZero prog expr =
+    claim (equal (Check.reductionSteps 0 prog expr) [ ( RRefl expr, [] ) ]) refl
 
 
-reduceStep : Int -> Program -> Expr -> Expr -> Proof
-reduceStep fuel prog expr next =
-    assume (equal (fuel <= 0) False)
-        (assume (equal (Elm.stepTotal prog expr) (Just next))
-            (claim (equal (Check.reduce fuel prog expr) (Check.reduce (fuel - 1) prog next)) auto)
-        )
-
-
-reduceStuck : Int -> Program -> Expr -> Proof
-reduceStuck fuel prog expr =
-    assume (equal (fuel <= 0) False)
-        (assume (equal (Elm.stepTotal prog expr) Nothing)
-            (claim (equal (Check.reduce fuel prog expr) expr) auto)
-        )
-
-
-replayReduceZero : Program -> Expr -> Proof
-replayReduceZero prog expr =
+{-| For arbitrary programs and inputs replay can fail, including when
+the input itself is ill-typed. A successful reduction must produce the
+opaque proof of the exact requested endpoint.
+-}
+reduceSound : Int -> Program -> Expr -> Proof
+reduceSound fuel prog expr =
     claim
-        (equal
-            (Maybe.map Check.theoremSummary (Check.replayReduce 0 prog expr))
-            (Just ( prog, [], FEq expr (Check.reduce 0 prog expr) ))
+        (equal (Check.replayReduce fuel prog expr)
+            (if Elm.validFuel fuel then
+                Spec.prove prog (FEq expr (Check.reduce fuel prog expr)) (Check.reductionSteps fuel prog expr)
+
+             else
+                Nothing
+            )
         )
         refl
 
 
-replayReduceNonPos : Int -> Program -> Expr -> Proof
-replayReduceNonPos fuel prog expr =
-    when (fuel <= 0)
-        (claim
-            (equal
-                (Maybe.map Check.theoremSummary (Check.replayReduce fuel prog expr))
-                (Just ( prog, [], FEq expr (Check.reduce fuel prog expr) ))
+reduceProjection : Int -> Program -> Expr -> Proof
+reduceProjection fuel prog expr =
+    claim
+        (equal (Check.reduce fuel prog expr)
+            (case Check.expandReduceChain prog fuel expr 0 of
+                ( _, _, end ) ->
+                    end
             )
-            auto
+        )
+        refl
+
+
+traceProjection : Int -> Program -> Expr -> Proof
+traceProjection fuel prog expr =
+    claim
+        (equal (Check.reductionSteps fuel prog expr)
+            (case Check.expandReduceChain prog fuel expr 0 of
+                ( steps, _, _ ) ->
+                    steps
+            )
+        )
+        refl
+
+
+theoremFactIdentity : Theorem -> Proof
+theoremFactIdentity theorem =
+    claim (equal (Check.theoremFact theorem) theorem) refl
+
+
+factsOfIdentity : Array Theorem -> Proof
+factsOfIdentity table =
+    claim (equal (Check.factsOf table) table) refl
+
+
+factsOfLength : Array Theorem -> Proof
+factsOfLength table =
+    claim (equal (Array.length (Check.factsOf table)) (Array.length table))
+        (rewrite (factsOfIdentity table) refl)
+
+
+factsOfPush : Theorem -> Array Theorem -> Proof
+factsOfPush theorem table =
+    claim
+        (equal (Check.factsOf (Array.push theorem table))
+            (Array.push (Check.theoremFact theorem) (Check.factsOf table))
+        )
+        (rewrite (factsOfIdentity (Array.push theorem table))
+            (rewrite (theoremFactIdentity theorem)
+                (rewrite (factsOfIdentity table) refl)
+            )
         )
 
 
-replayReduceStuck : Int -> Program -> Expr -> Proof
-replayReduceStuck fuel prog expr =
-    assume (equal (fuel <= 0) False)
-        (assume (equal (Elm.stepTotal prog expr) Nothing)
-            (claim
-                (equal
-                    (Maybe.map Check.theoremSummary (Check.replayReduce fuel prog expr))
-                    (Just ( prog, [], FEq expr (Check.reduce fuel prog expr) ))
-                )
-                auto
+factsOfGet : Int -> Array Theorem -> Proof
+factsOfGet i table =
+    claim (equal (Array.get i (Check.factsOf table)) (Array.get i table))
+        (rewrite (factsOfIdentity table) refl)
+
+
+checkNodeSound : Program -> Array Theorem -> CertNode -> Proof
+checkNodeSound prog table node =
+    claim (equal (Check.checkNode prog (Check.factsOf table) node) (Check.replayNode prog table node))
+        (rewrite (factsOfIdentity table) refl)
+
+
+foldNodesSound : Program -> Array Theorem -> List CertNode -> Proof
+foldNodesSound prog table nodes =
+    claim (equal (Check.foldNodes prog (Check.factsOf table) nodes) (Check.replayNodes prog table nodes))
+        (rewrite (factsOfIdentity table) refl)
+
+
+replayNodeSound : Program -> Array Theorem -> CertNode -> Proof
+replayNodeSound prog table node =
+    claim
+        (equal (Check.replayNode prog table node)
+            (let
+                base =
+                    Array.length table
+
+                lookup i =
+                    if i < 0 || i >= base then
+                        Nothing
+
+                    else
+                        Just i
+             in
+             case Check.expandUsing prog lookup base node of
+                Nothing ->
+                    Nothing
+
+                Just ( added, _ ) ->
+                    Spec.replayStepsLoop prog added table Nothing
             )
         )
+        refl
 
 
-{-| Inductive step lemma for `reduceSound`: given `0 <= fuel` and the universal
-induction hypothesis for `fuel`, establishes `replayReduce (fuel + 1) prog expr`
-soundly produces an opaque `Spec.Theorem` for `expr == reduce (fuel + 1) prog expr`.
+expandOneNodeSound : Program -> Array Int -> Int -> CertNode -> Proof
+expandOneNodeSound prog indices base node =
+    claim
+        (equal (Check.expandOneNode prog indices base node)
+            (Check.expandUsing prog (\i -> Array.get i indices) base node)
+        )
+        refl
+
+
+singleSound : Int -> Rule -> List Int -> Proof
+singleSound base rule premises =
+    claim (equal (Check.single base rule premises) (Just ( [ ( rule, premises ) ], base ))) refl
+
+
+{-| Primitive node refinement. The lookup function is arbitrary, so the
+same equations cover both local replay and whole-certificate expansion.
 -}
-reduceSoundStep : Int -> Program -> Expr -> Proof
-reduceSoundStep fuel prog ex =
-    when (0 <= fuel)
-        (assume
-            (forAll
-                (\expr ->
-                    equal
-                        (Maybe.map Check.theoremSummary (Check.replayReduce fuel prog expr))
-                        (Just ( prog, [], FEq expr (Check.reduce fuel prog expr) ))
-                )
-            )
-            (case (fuel + 1) <= 0 of
-                True ->
-                    claim
-                        (equal
-                            (Maybe.map Check.theoremSummary (Check.replayReduce (fuel + 1) prog ex))
-                            (Just ( prog, [], FEq ex (Check.reduce (fuel + 1) prog ex) ))
-                        )
-                        auto
+expandTrueIntro : Program -> (Int -> Maybe Int) -> Int -> Proof
+expandTrueIntro prog lookup base =
+    claim (equal (Check.expandUsing prog lookup base NTrueIntro) (Just ( [ ( RTrueIntro, [] ) ], base ))) refl
 
-                False ->
-                    case Elm.stepTotal prog ex of
+
+expandAssume : Program -> (Int -> Maybe Int) -> Int -> Formula -> Proof
+expandAssume prog lookup base p =
+    claim (equal (Check.expandUsing prog lookup base (NAssume p)) (Just ( [ ( RAssume p, [] ) ], base ))) refl
+
+
+expandDischarge : Program -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
+expandDischarge prog lookup base p i =
+    claim (equal (Check.expandUsing prog lookup base (NDischarge p i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RDischarge p) [ si ]))) refl
+
+
+expandModusPonens : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
+expandModusPonens prog lookup base i j =
+    claim (equal (Check.expandUsing prog lookup base (NModusPonens i j)) (Maybe.map2 (\si sj -> ( [ ( RModusPonens, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
+
+
+expandAndIntro : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
+expandAndIntro prog lookup base i j =
+    claim (equal (Check.expandUsing prog lookup base (NAndIntro i j)) (Maybe.map2 (\si sj -> ( [ ( RAndIntro, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
+
+
+expandAndLeft : Program -> (Int -> Maybe Int) -> Int -> Int -> Proof
+expandAndLeft prog lookup base i =
+    claim (equal (Check.expandUsing prog lookup base (NAndLeft i)) (lookup i |> Maybe.andThen (\si -> Check.single base RAndLeft [ si ]))) refl
+
+
+expandAndRight : Program -> (Int -> Maybe Int) -> Int -> Int -> Proof
+expandAndRight prog lookup base i =
+    claim (equal (Check.expandUsing prog lookup base (NAndRight i)) (lookup i |> Maybe.andThen (\si -> Check.single base RAndRight [ si ]))) refl
+
+
+expandOrLeft : Program -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
+expandOrLeft prog lookup base q i =
+    claim (equal (Check.expandUsing prog lookup base (NOrLeft q i)) (lookup i |> Maybe.andThen (\si -> Check.single base (ROrLeft q) [ si ]))) refl
+
+
+expandOrRight : Program -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
+expandOrRight prog lookup base p i =
+    claim (equal (Check.expandUsing prog lookup base (NOrRight p i)) (lookup i |> Maybe.andThen (\si -> Check.single base (ROrRight p) [ si ]))) refl
+
+
+expandOrElim : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Int -> Proof
+expandOrElim prog lookup base i j k =
+    claim (equal (Check.expandUsing prog lookup base (NOrElim i j k)) (Maybe.map3 (\si sj sk -> ( [ ( ROrElim, [ si, sj, sk ] ) ], base )) (lookup i) (lookup j) (lookup k))) refl
+
+
+expandNotIntro : Program -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
+expandNotIntro prog lookup base p i =
+    claim (equal (Check.expandUsing prog lookup base (NNotIntro p i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RNotIntro p) [ si ]))) refl
+
+
+expandNotElim : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
+expandNotElim prog lookup base i j =
+    claim (equal (Check.expandUsing prog lookup base (NNotElim i j)) (Maybe.map2 (\si sj -> ( [ ( RNotElim, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
+
+
+expandExFalso : Program -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
+expandExFalso prog lookup base q i =
+    claim (equal (Check.expandUsing prog lookup base (NExFalso q i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RExFalso q) [ si ]))) refl
+
+
+expandRefl : Program -> (Int -> Maybe Int) -> Int -> Expr -> Proof
+expandRefl prog lookup base e =
+    claim (equal (Check.expandUsing prog lookup base (NRefl e)) (Just ( [ ( RRefl e, [] ) ], base ))) refl
+
+
+expandSym : Program -> (Int -> Maybe Int) -> Int -> Int -> Proof
+expandSym prog lookup base i =
+    claim (equal (Check.expandUsing prog lookup base (NSym i)) (lookup i |> Maybe.andThen (\si -> Check.single base RSym [ si ]))) refl
+
+
+expandTrans : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
+expandTrans prog lookup base i j =
+    claim (equal (Check.expandUsing prog lookup base (NTrans i j)) (Maybe.map2 (\si sj -> ( [ ( RTrans, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
+
+
+expandStepTotal : Program -> (Int -> Maybe Int) -> Int -> Expr -> Proof
+expandStepTotal prog lookup base e =
+    claim (equal (Check.expandUsing prog lookup base (NStepTotal e)) (Just ( [ ( RStepTotal e, [] ) ], base ))) refl
+
+
+expandStepRaw : Program -> (Int -> Maybe Int) -> Int -> Expr -> Proof
+expandStepRaw prog lookup base e =
+    claim (equal (Check.expandUsing prog lookup base (NStepRaw e)) (Just ( [ ( RStepRaw e, [] ) ], base ))) refl
+
+
+expandDelta : Program -> (Int -> Maybe Int) -> Int -> Expr -> Proof
+expandDelta prog lookup base e =
+    claim (equal (Check.expandUsing prog lookup base (NDelta e)) (Just ( [ ( RDelta e, [] ) ], base ))) refl
+
+
+expandEvalRefl : Program -> (Int -> Maybe Int) -> Int -> Expr -> Proof
+expandEvalRefl prog lookup base e =
+    claim (equal (Check.expandUsing prog lookup base (NEvalRefl e)) (Just ( [ ( REvalRefl e, [] ) ], base ))) refl
+
+
+expandEvalTrans : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
+expandEvalTrans prog lookup base i j =
+    claim (equal (Check.expandUsing prog lookup base (NEvalTrans i j)) (Maybe.map2 (\si sj -> ( [ ( REvalTrans, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
+
+
+expandFinish : Program -> (Int -> Maybe Int) -> Int -> Int -> Proof
+expandFinish prog lookup base i =
+    claim (equal (Check.expandUsing prog lookup base (NFinish i)) (lookup i |> Maybe.andThen (\si -> Check.single base RFinish [ si ]))) refl
+
+
+expandSubst : Program -> (Int -> Maybe Int) -> Int -> String -> Formula -> Int -> Int -> Proof
+expandSubst prog lookup base v t i j =
+    claim (equal (Check.expandUsing prog lookup base (NSubst v t i j)) (Maybe.map2 (\si sj -> ( [ ( RSubst v t, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
+
+
+expandCtorDisj : Program -> (Int -> Maybe Int) -> Int -> Int -> Proof
+expandCtorDisj prog lookup base i =
+    claim (equal (Check.expandUsing prog lookup base (NCtorDisj i)) (lookup i |> Maybe.andThen (\si -> Check.single base RCtorDisj [ si ]))) refl
+
+
+expandCtorInj : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
+expandCtorInj prog lookup base f i =
+    claim (equal (Check.expandUsing prog lookup base (NCtorInj f i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RCtorInj f) [ si ]))) refl
+
+
+expandForAllIntro : Program -> (Int -> Maybe Int) -> Int -> Binder -> Int -> Proof
+expandForAllIntro prog lookup base x i =
+    claim (equal (Check.expandUsing prog lookup base (NForAllIntro x i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RForAllIntro x) [ si ]))) refl
+
+
+expandForAllElim : Program -> (Int -> Maybe Int) -> Int -> Expr -> Int -> Proof
+expandForAllElim prog lookup base e i =
+    claim (equal (Check.expandUsing prog lookup base (NForAllElim e i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RForAllElim e) [ si ]))) refl
+
+
+expandExistsIntro : Program -> (Int -> Maybe Int) -> Int -> Expr -> Binder -> Formula -> Int -> Proof
+expandExistsIntro prog lookup base e x b i =
+    claim (equal (Check.expandUsing prog lookup base (NExistsIntro e x b i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RExistsIntro e x b) [ si ]))) refl
+
+
+expandInduct : Program -> (Int -> Maybe Int) -> Int -> String -> Binder -> Formula -> List ( String, List String ) -> List Int -> Proof
+expandInduct prog lookup base tn vn b cv idxs =
+    claim (equal (Check.expandUsing prog lookup base (NInduct tn vn b cv idxs)) (Check.lookupAll lookup idxs |> Maybe.andThen (\mapped -> Check.single base (RInduct tn vn b cv) mapped))) refl
+
+
+expandNatInduct : Program -> (Int -> Maybe Int) -> Int -> String -> Formula -> Int -> Int -> Proof
+expandNatInduct prog lookup base vn b i j =
+    claim (equal (Check.expandUsing prog lookup base (NNatInduct vn b i j)) (Maybe.map2 (\si sj -> ( [ ( RNatInduct vn b, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
+
+
+expandBoolCases : Program -> (Int -> Maybe Int) -> Int -> Expr -> Int -> Int -> Proof
+expandBoolCases prog lookup base e i j =
+    claim (equal (Check.expandUsing prog lookup base (NBoolCases e i j)) (Maybe.map2 (\si sj -> ( [ ( RBoolCases e, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
+
+
+expandIntAxiom : Program -> (Int -> Maybe Int) -> Int -> IntAxiom -> Proof
+expandIntAxiom prog lookup base ax =
+    claim (equal (Check.expandUsing prog lookup base (NIntAxiom ax)) (Just ( [ ( RIntAxiom ax, [] ) ], base ))) refl
+
+
+expandCompute : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Expr -> Expr -> Proof
+expandCompute prog lookup base left right a b =
+    claim
+        (equal (Check.expandUsing prog lookup base (NCompute left right a b))
+            (if not (Elm.validFuel left && Elm.validFuel right) then
+                Nothing
+
+             else
+                Check.computeExpansion prog base left right a b
+            )
+        )
+        refl
+
+
+{-| Both endpoints must coincide. The final two primitive steps reverse
+the right chain and join it to the left chain at the exact trace indices.
+-}
+computeSound : Program -> Int -> Int -> Int -> Expr -> Expr -> Proof
+computeSound prog base left right a b =
+    claim
+        (equal (Check.computeExpansion prog base left right a b)
+            (let
+                ( ls, li, x ) =
+                    Check.expandReduceChain prog left a base
+
+                ( rs, ri, y ) =
+                    Check.expandReduceChain prog right b (base + List.length ls)
+             in
+             if not (Elm.equivalent x y) then
+                Nothing
+
+             else
+                let
+                    sym =
+                        base + List.length ls + List.length rs
+
+                    last =
+                        sym + 1
+                in
+                Just ( ls ++ rs ++ [ ( RSym, [ ri ] ), ( RTrans, [ li, sym ] ) ], last )
+            )
+        )
+        refl
+
+
+rejectNegativeLeft : Program -> (Int -> Maybe Int) -> Int -> Expr -> Expr -> Proof
+rejectNegativeLeft prog lookup base a b =
+    claim (equal (Check.expandUsing prog lookup base (NCompute -1 0 a b)) Nothing) refl
+
+
+rejectNegativeRight : Program -> (Int -> Maybe Int) -> Int -> Expr -> Expr -> Proof
+rejectNegativeRight prog lookup base a b =
+    claim (equal (Check.expandUsing prog lookup base (NCompute 0 -1 a b)) Nothing) refl
+
+
+{-| Failure propagates, a successful node advances the primitive index
+by its exact number of steps, and only the final index can be published.
+-}
+transitionSound : Program -> CertNode -> Maybe Check.Trace -> Proof
+transitionSound prog node state =
+    claim
+        (equal (Check.expandStep prog node state)
+            (case state of
+                Nothing ->
+                    Nothing
+
+                Just trace ->
+                    case Check.expandOneNode prog trace.indices trace.next node of
                         Nothing ->
-                            claim
-                                (equal
-                                    (Maybe.map Check.theoremSummary (Check.replayReduce (fuel + 1) prog ex))
-                                    (Just ( prog, [], FEq ex (Check.reduce (fuel + 1) prog ex) ))
-                                )
-                                auto
+                            Nothing
 
-                        Just nx ->
-                            claim
-                                (equal
-                                    (Maybe.map Check.theoremSummary (Check.replayReduce (fuel + 1) prog ex))
-                                    (Just ( prog, [], FEq ex (Check.reduce (fuel + 1) prog ex) ))
-                                )
-                                auto
+                        Just ( added, resultIdx ) ->
+                            let
+                                next =
+                                    trace.next + List.length added
+                            in
+                            if next > 1048576 || resultIdx /= next - 1 then
+                                Nothing
+
+                            else
+                                Just
+                                    { indices = Array.push resultIdx trace.indices
+                                    , reversed = List.reverse added ++ trace.reversed
+                                    , next = next
+                                    }
+            )
+        )
+        refl
+
+
+traceSound : Program -> List CertNode -> Array Int -> List ( Rule, List Int ) -> Int -> Proof
+traceSound prog nodes indices steps next =
+    claim
+        (equal (Check.expandNodesLoop prog nodes indices steps next)
+            (Maybe.map (\trace -> List.reverse trace.reversed)
+                (Check.expandFold prog nodes (Just { indices = indices, reversed = steps, next = next }))
+            )
+        )
+        refl
+
+
+{-| The actual tail-recursive expansion simulates the left fold from
+EVERY incoming table, index, reversed primitive trace or failure. The
+cons step specializes the IH at the successor state, without assuming
+that the node checked successfully.
+-}
+expandFoldSound : Program -> List CertNode -> Proof
+expandFoldSound prog nodes =
+    case nodes of
+        [] ->
+            claim
+                (forAll
+                    (\state ->
+                        equal (Check.expandFold prog [] state)
+                            (List.foldl (Check.expandStep prog) state [])
+                    )
+                )
+                refl
+
+        node :: rest ->
+            claim
+                (forAll
+                    (\state ->
+                        equal (Check.expandFold prog (node :: rest) state)
+                            (List.foldl (Check.expandStep prog) state (node :: rest))
+                    )
+                )
+                (use (expandFoldSound prog rest))
+
+
+foldAt : Program -> List CertNode -> Maybe Check.Trace -> Proof
+foldAt prog nodes state =
+    claim
+        (equal (Check.expandFold prog nodes state)
+            (List.foldl (Check.expandStep prog) state nodes)
+        )
+        (use (expandFoldSound prog nodes))
+
+
+expansionSound : Program -> Certificate -> Proof
+expansionSound prog cert =
+    claim
+        (equal (Check.expandToSpec prog cert)
+            (Check.expandNodesLoop prog cert.nodes Array.empty [] 0)
+        )
+        refl
+
+
+expandedTrace : Program -> Certificate -> Proof
+expandedTrace prog cert =
+    claim
+        (equal (Check.expandToSpec prog cert)
+            (Maybe.map (\trace -> List.reverse trace.reversed)
+                (List.foldl (Check.expandStep prog)
+                    (Just { indices = Array.empty, reversed = [], next = 0 })
+                    cert.nodes
+                )
+            )
+        )
+        (rewrite (expansionSound prog cert)
+            (rewrite (traceSound prog cert.nodes Array.empty [] 0)
+                (rewrite (foldAt prog cert.nodes (Just { indices = Array.empty, reversed = [], next = 0 })) refl)
             )
         )
 
 
-{-| Inductive soundness of `Check.reduce` over ALL non-negative `fuel`, ALL `prog`,
-and ALL `expr`: `Check.replayReduce fuel prog expr` constructs an opaque
-`Spec.Theorem` strictly via `Spec.step` deriving `expr == Check.reduce fuel prog expr`.
--}
-reduceSound : Int -> Program -> Proof
-reduceSound fuel prog =
-    when (0 <= fuel)
-        (claim
-            (forAll
-                (\expr ->
-                    equal
-                        (Maybe.map Check.theoremSummary (Check.replayReduce fuel prog expr))
-                        (Just ( prog, [], FEq expr (Check.reduce fuel prog expr) ))
-                )
+emptyRejected : Program -> Formula -> Proof
+emptyRejected prog goal =
+    claim (equal (Spec.derives prog goal []) False) refl
+
+
+deriveSound : Program -> Formula -> List ( Rule, List Int ) -> Proof
+deriveSound prog goal steps =
+    claim
+        (equal (Spec.derives prog goal steps)
+            (case Spec.prove prog goal steps of
+                Just _ ->
+                    True
+
+                Nothing ->
+                    False
             )
-            (natInduct fuel refl (use (reduceSoundStep fuel prog)))
         )
+        refl
 
 
-{-|
+proveSound : Program -> Formula -> List ( Rule, List Int ) -> Proof
+proveSound prog goal steps =
+    claim
+        (equal (Spec.prove prog goal steps)
+            (case Spec.replaySteps prog steps of
+                Just theorem ->
+                    if Spec.closed goal theorem then
+                        Just theorem
 
-1.  Refinement of `Check.checkNode` against LCF `Check.replayNode` (`Spec.step`).
+                    else
+                        Nothing
 
+                Nothing ->
+                    Nothing
+            )
+        )
+        refl
+
+
+acceptDefinition : Program -> Formula -> Certificate -> Proof
+acceptDefinition prog goal cert =
+    claim
+        (equal (Check.accept prog goal cert)
+            (if cert.goal /= goal then
+                False
+
+             else
+                Spec.derives prog goal (Maybe.withDefault [] (Check.expandToSpec prog cert))
+            )
+        )
+        refl
+
+
+{-| The refinement from arbitrary certificates to an independently
+folded primitive trace uses the induction hypothesis at every successor
+state, including the failure state.
 -}
-checkNodeTrueIntro : Program -> Array Theorem -> Proof
-checkNodeTrueIntro prog thms =
+acceptFoldSound : Program -> Formula -> Certificate -> Proof
+acceptFoldSound prog goal cert =
     claim
-        (equal
-            (Check.checkNode prog (Check.factsOf thms) NTrueIntro)
-            (Maybe.map Check.theoremFact (Check.replayNode prog thms NTrueIntro))
-        )
-        refl
-
-
-checkNodeAssume : Program -> Array Theorem -> Formula -> Proof
-checkNodeAssume prog thms p =
-    claim
-        (equal
-            (Check.checkNode prog (Check.factsOf thms) (NAssume p))
-            (Maybe.map Check.theoremFact (Check.replayNode prog thms (NAssume p)))
-        )
-        refl
-
-
-checkNodeRefl : Program -> Array Theorem -> Expr -> Proof
-checkNodeRefl prog thms e =
-    claim
-        (equal
-            (Check.checkNode prog (Check.factsOf thms) (NRefl e))
-            (Maybe.map Check.theoremFact (Check.replayNode prog thms (NRefl e)))
-        )
-        refl
-
-
-checkNodeStepTotal : Program -> Array Theorem -> Expr -> Proof
-checkNodeStepTotal prog thms e =
-    case Elm.stepTotal prog e of
-        Nothing ->
-            claim
-                (equal
-                    (Check.checkNode prog (Check.factsOf thms) (NStepTotal e))
-                    (Maybe.map Check.theoremFact (Check.replayNode prog thms (NStepTotal e)))
-                )
-                auto
-
-        Just next ->
-            claim
-                (equal
-                    (Check.checkNode prog (Check.factsOf thms) (NStepTotal e))
-                    (Maybe.map Check.theoremFact (Check.replayNode prog thms (NStepTotal e)))
-                )
-                auto
-
-
-checkNodeStepRaw : Program -> Array Theorem -> Expr -> Proof
-checkNodeStepRaw prog thms e =
-    case Elm.stepRaw prog e of
-        Nothing ->
-            claim
-                (equal
-                    (Check.checkNode prog (Check.factsOf thms) (NStepRaw e))
-                    (Maybe.map Check.theoremFact (Check.replayNode prog thms (NStepRaw e)))
-                )
-                auto
-
-        Just next ->
-            claim
-                (equal
-                    (Check.checkNode prog (Check.factsOf thms) (NStepRaw e))
-                    (Maybe.map Check.theoremFact (Check.replayNode prog thms (NStepRaw e)))
-                )
-                auto
-
-
-checkNodeEvalRefl : Program -> Array Theorem -> Expr -> Proof
-checkNodeEvalRefl prog thms e =
-    claim
-        (equal
-            (Check.checkNode prog (Check.factsOf thms) (NEvalRefl e))
-            (Maybe.map Check.theoremFact (Check.replayNode prog thms (NEvalRefl e)))
-        )
-        refl
-
-
-checkNodeIntAxiom : Program -> Array Theorem -> IntAxiom -> Proof
-checkNodeIntAxiom prog thms ax =
-    claim
-        (equal
-            (Check.checkNode prog (Check.factsOf thms) (NIntAxiom ax))
-            (Maybe.map Check.theoremFact (Check.replayNode prog thms (NIntAxiom ax)))
-        )
-        auto
-
-
-checkNodeComputeZero : Program -> Array Theorem -> Expr -> Proof
-checkNodeComputeZero prog thms e =
-    claim
-        (equal
-            (Check.checkNode prog (Check.factsOf thms) (NCompute 0 0 e e))
-            (Maybe.map Check.theoremFact (Check.replayNode prog thms (NCompute 0 0 e e)))
-        )
-        refl
-
-
-checkNodeComputeStep : Program -> Array Theorem -> Expr -> Expr -> Proof
-checkNodeComputeStep prog thms a b =
-    assume (equal (Elm.stepTotal prog a) (Just b))
-        (claim
+        (implies (equal (Check.accept prog goal cert) True)
             (equal
-                (Check.checkNode prog (Check.factsOf thms) (NCompute 1 0 a b))
-                (Maybe.map Check.theoremFact (Check.replayNode prog thms (NCompute 1 0 a b)))
-            )
-            auto
-        )
-
-
-checkNodeComputeNegative : Program -> Array Theorem -> Expr -> Expr -> Proof
-checkNodeComputeNegative prog thms a b =
-    claim
-        (equal
-            (Check.checkNode prog (Check.factsOf thms) (NCompute -1 0 a b))
-            Nothing
-        )
-        refl
-
-
-{-|
-
-1.  `foldNodes` and `accept` soundness against LCF `replayAccept` & `Spec.derives`.
-
--}
-foldNodesEmpty : Program -> Array Theorem -> Proof
-foldNodesEmpty prog thms =
-    claim
-        (equal
-            (Check.foldNodes prog (Check.factsOf thms) [])
-            (Maybe.map Check.factsOf (Check.replayNodes prog thms []))
-        )
-        refl
-
-
-acceptRejectsGoalMismatch : Program -> Formula -> Certificate -> Proof
-acceptRejectsGoalMismatch prog goal cert =
-    assume (equal (cert.goal /= goal) True)
-        (claim (equal (Check.accept prog goal cert) False) auto)
-
-
-acceptRejectsEmpty : Program -> Formula -> Proof
-acceptRejectsEmpty prog goal =
-    claim (equal (Check.accept prog goal { goal = goal, nodes = [] }) False) refl
-
-
-acceptTrueIntroSound : Program -> Proof
-acceptTrueIntroSound prog =
-    claim
-        (equal
-            (Check.accept prog FTrue { goal = FTrue, nodes = [ NTrueIntro ] })
-            (Spec.derives prog FTrue (Maybe.withDefault [] (Check.expandToSpec prog { goal = FTrue, nodes = [ NTrueIntro ] })))
-        )
-        refl
-
-
-acceptReflSound : Program -> Expr -> Proof
-acceptReflSound prog e =
-    claim
-        (equal
-            (Check.accept prog (FEq e e) { goal = FEq e e, nodes = [ NRefl e ] })
-            (Spec.derives prog (FEq e e) (Maybe.withDefault [] (Check.expandToSpec prog { goal = FEq e e, nodes = [ NRefl e ] })))
-        )
-        refl
-
-
-acceptComputeStepSound : Program -> Expr -> Expr -> Proof
-acceptComputeStepSound prog a b =
-    assume (equal (Elm.stepTotal prog a) (Just b))
-        (claim
-            (equal
-                (Check.accept prog (FEq a b) { goal = FEq a b, nodes = [ NCompute 1 0 a b ] })
-                (Spec.derives prog (FEq a b) (Maybe.withDefault [] (Check.expandToSpec prog { goal = FEq a b, nodes = [ NCompute 1 0 a b ] })))
-            )
-            auto
-        )
-
-
-{-| Multi-node DAG soundness: `[ NAssume p, NDischarge p 0 ]` exercises `foldNodes`,
-`Array.push`, `Array.get`, assumption tracking, discharge, and `expandToSpec`.
--}
-acceptTwoStepSound : Program -> Formula -> Proof
-acceptTwoStepSound prog p =
-    claim
-        (equal
-            (Check.accept prog (FImplies p p) { goal = FImplies p p, nodes = [ NAssume p, NDischarge p 0 ] })
-            (Spec.derives prog (FImplies p p) (Maybe.withDefault [] (Check.expandToSpec prog { goal = FImplies p p, nodes = [ NAssume p, NDischarge p 0 ] })))
-        )
-        refl
-
-
-{-| Capstone theorem: `Check.accept` agrees with LCF `Check.replayAccept`
-and `Spec.derives` on closed certificates built over empty/single-step/compute proofs.
--}
-acceptSound : Program -> Formula -> Expr -> Proof
-acceptSound prog goal e =
-    when (Check.accept prog goal { goal = goal, nodes = [ NCompute 0 0 e e ] })
-        (claim
-            (equal
-                (Spec.derives prog goal (Maybe.withDefault [] (Check.expandToSpec prog { goal = goal, nodes = [ NCompute 0 0 e e ] })))
+                (Spec.derives prog
+                    goal
+                    (Maybe.withDefault []
+                        (Maybe.map (\trace -> List.reverse trace.reversed)
+                            (List.foldl (Check.expandStep prog)
+                                (Just { indices = Array.empty, reversed = [], next = 0 })
+                                cert.nodes
+                            )
+                        )
+                    )
+                )
                 True
             )
-            auto
         )
+        (rewrite (acceptDefinition prog goal cert)
+            (rewrite (expandedTrace prog cert) (byCases (cert.goal /= goal) auto auto))
+        )
+
+
+{-| Universal soundness. No restriction on the number or kind of nodes,
+the referenced indices, the declared goal, or the program being checked.
+-}
+acceptSound : Program -> Formula -> Certificate -> Proof
+acceptSound prog goal cert =
+    claim
+        (implies (equal (Check.accept prog goal cert) True)
+            (equal (Spec.derives prog goal (Maybe.withDefault [] (Check.expandToSpec prog cert))) True)
+        )
+        (rewrite (expandedTrace prog cert) (use (acceptFoldSound prog goal cert)))

@@ -8,19 +8,19 @@ port module Prover.Main exposing
 
 Exposes JSON ports for three commands:
 
-  - `check`: verify app + proof modules (`Check.accept`, optional `Spec.replaySteps` and certificate export)
-  - `self-check`: verify the real `Prover.Elm`, `Prover.Spec`, `Prover.Check`, `ElmProof`, and `CheckProof` sources through `Spec.step`
-  - `replay`: decode external JSON `Check.Certificate` bundles and validate them directly against `Check.accept` (and optionally `Spec.replaySteps`)
+  - `check` verifies application and proof modules and can export certificates
+  - `self-check` verifies the semantics, types, kernel and checker against pinned statements
+  - `replay` reconstructs source obligations and checks all their certificates without proof search
 
 -}
 
 import Dict
 import Json.Decode as JD exposing (Decoder)
 import Json.Encode as JE
-import Prover.Check as Check exposing (CertNode(..), Certificate)
-import Prover.Elm as Elm exposing (Expr(..), Pattern(..), PrimOp(..))
+import Prover.Check exposing (CertNode(..), Certificate)
+import Prover.Elm as Elm exposing (Binder, Expr(..), Pattern(..), PrimOp(..), Sort(..))
 import Prover.Prove as Prove exposing (ProofResult, SourceFile, VerifyReport)
-import Prover.Spec as Spec exposing (Formula(..), IntAxiom(..))
+import Prover.Spec exposing (Formula(..), IntAxiom(..))
 
 
 port request : (JE.Value -> msg) -> Sub msg
@@ -99,102 +99,97 @@ handleRequest raw =
 
 handleReplay : { requireSpec : Bool, files : List SourceFile, entries : List ReplayEntry } -> JE.Value
 handleReplay req =
-    case Prove.parseAndLower req.files of
-        Err errs ->
-            JE.object
-                [ ( "ok", JE.bool False )
-                , ( "results", JE.list identity [] )
-                , ( "errors", JE.list JE.string errs )
-                ]
-
-        Ok prog ->
-            let
-                checkEntry entry =
-                    let
-                        cert =
-                            entry.certificate
-
-                        accepted =
-                            Check.accept prog cert.goal cert
-
-                        ( specOk, specSteps, msg ) =
-                            if not accepted then
-                                ( False, 0, "Check.accept rejected certificate" )
-
-                            else if req.requireSpec then
-                                case Check.expandToSpec prog cert |> Maybe.andThen (\s -> Spec.replaySteps prog s |> Maybe.map (\t -> ( t, List.length s ))) of
-                                    Just ( thm, n ) ->
-                                        if List.isEmpty (Spec.assumptionsOf thm) && Spec.conclusionOf thm == cert.goal then
-                                            ( True, n, "Replayed and accepted by Check.accept + Spec.replaySteps" )
-
-                                        else
-                                            ( False, n, "Spec.replaySteps conclusion mismatch" )
-
-                                    Nothing ->
-                                        ( False, 0, "Spec.replaySteps rejected expanded certificate" )
-
-                            else
-                                ( False, 0, "Replayed and accepted by Check.accept" )
-
-                        passed =
-                            accepted && (not req.requireSpec || specOk)
-                    in
-                    { moduleName = "Replay"
-                    , name = entry.name
-                    , kind = "replay"
-                    , goal = Spec.formulaToString cert.goal
-                    , passed = passed
-                    , specVerified = specOk
-                    , certificate = Nothing
-                    , nodeCount = List.length cert.nodes
-                    , specStepCount = specSteps
-                    , message = msg
-                    }
-
-                results =
-                    List.map checkEntry req.entries
-
-                allOk =
-                    not (List.isEmpty results) && List.all .passed results
-            in
-            JE.object
-                [ ( "ok", JE.bool allOk )
-                , ( "results", JE.list (encodeResult False) results )
-                , ( "errors"
-                  , if List.isEmpty results then
-                        JE.list JE.string [ "No certificates supplied to replay" ]
-
-                    else
-                        JE.list JE.string []
-                  )
-                ]
+    Prove.replayProject { requireSpec = req.requireSpec } req.files req.entries
+        |> encodeReport False
 
 
 
 -- REQUEST & REPORT CODECS
 
 
+optionalBool : String -> Decoder Bool
+optionalBool name =
+    JD.keyValuePairs JD.value
+        |> JD.andThen
+            (\fields ->
+                if List.any (\( k, _ ) -> k == name) fields then
+                    JD.field name JD.bool
+
+                else
+                    JD.succeed False
+            )
+
+
+safeInt : Decoder Int
+safeInt =
+    JD.int
+        |> JD.andThen
+            (\i ->
+                if Elm.isSafeInt i then
+                    JD.succeed i
+
+                else
+                    JD.fail "Expected a safe integer"
+            )
+
+
+fuel : Decoder Int
+fuel =
+    safeInt
+        |> JD.andThen
+            (\i ->
+                if Elm.validFuel i then
+                    JD.succeed i
+
+                else
+                    JD.fail "Invalid reduction fuel"
+            )
+
+
+scalar : Decoder Char
+scalar =
+    JD.string
+        |> JD.andThen
+            (\s ->
+                case String.uncons s of
+                    Just ( ch, "" ) ->
+                        let
+                            code =
+                                Char.toCode ch
+                        in
+                        if (code < 0xD800 || code > 0xDFFF) && String.fromChar (Char.fromCode code) == s then
+                            JD.succeed ch
+
+                        else
+                            JD.fail "Invalid Unicode scalar"
+
+                    _ ->
+                        JD.fail "Expected one character"
+            )
+
+
 decodeCommand : Decoder Command
 decodeCommand =
-    JD.field "command" JD.string
+    JD.map3 (\cmd rs ic -> ( cmd, rs, ic ))
+        (JD.field "command" JD.string)
+        (optionalBool "requireSpec")
+        (optionalBool "includeCertificates")
         |> JD.andThen
-            (\cmd ->
+            (\( cmd, rs, ic ) ->
+                let
+                    files =
+                        JD.field "files" (JD.list decodeSourceFile)
+                in
                 case cmd of
                     "check" ->
-                        JD.map3 (\rs ic fs -> CmdCheck { requireSpec = rs, includeCertificates = ic, files = fs })
-                            (JD.oneOf [ JD.field "requireSpec" JD.bool, JD.succeed False ])
-                            (JD.oneOf [ JD.field "includeCertificates" JD.bool, JD.succeed False ])
-                            (JD.field "files" (JD.list decodeSourceFile))
+                        JD.map (\fs -> CmdCheck { requireSpec = rs, includeCertificates = ic, files = fs }) files
 
                     "self-check" ->
-                        JD.map2 (\ic fs -> CmdSelfCheck { includeCertificates = ic, files = fs })
-                            (JD.oneOf [ JD.field "includeCertificates" JD.bool, JD.succeed False ])
-                            (JD.field "files" (JD.list decodeSourceFile))
+                        JD.map (\fs -> CmdSelfCheck { includeCertificates = ic, files = fs }) files
 
                     "replay" ->
-                        JD.map3 (\rs fs es -> CmdReplay { requireSpec = rs, files = fs, entries = es })
-                            (JD.oneOf [ JD.field "requireSpec" JD.bool, JD.succeed False ])
-                            (JD.field "files" (JD.list decodeSourceFile))
+                        JD.map2 (\fs es -> CmdReplay { requireSpec = rs, files = fs, entries = es })
+                            files
                             (JD.field "certificates" (JD.list decodeReplayEntry))
 
                     other ->
@@ -347,6 +342,9 @@ encodeCertNode node =
         NStepTotal e ->
             JE.object [ ( "tag", JE.string "NStepTotal" ), ( "e", encodeExpr e ) ]
 
+        NDelta e ->
+            JE.object [ ( "tag", JE.string "NDelta" ), ( "e", encodeExpr e ) ]
+
         NStepRaw e ->
             JE.object [ ( "tag", JE.string "NStepRaw" ), ( "e", encodeExpr e ) ]
 
@@ -355,6 +353,9 @@ encodeCertNode node =
 
         NEvalTrans i j ->
             JE.object [ ( "tag", JE.string "NEvalTrans" ), ( "i", JE.int i ), ( "j", JE.int j ) ]
+
+        NFinish i ->
+            JE.object [ ( "tag", JE.string "NFinish" ), ( "i", JE.int i ) ]
 
         NSubst v t i j ->
             JE.object
@@ -372,7 +373,7 @@ encodeCertNode node =
             JE.object [ ( "tag", JE.string "NCtorInj" ), ( "f", JE.int f ), ( "i", JE.int i ) ]
 
         NForAllIntro x i ->
-            JE.object [ ( "tag", JE.string "NForAllIntro" ), ( "x", JE.string x ), ( "i", JE.int i ) ]
+            JE.object [ ( "tag", JE.string "NForAllIntro" ), ( "x", encodeBinder x ), ( "i", JE.int i ) ]
 
         NForAllElim e i ->
             JE.object [ ( "tag", JE.string "NForAllElim" ), ( "e", encodeExpr e ), ( "i", JE.int i ) ]
@@ -381,7 +382,7 @@ encodeCertNode node =
             JE.object
                 [ ( "tag", JE.string "NExistsIntro" )
                 , ( "e", encodeExpr e )
-                , ( "x", JE.string x )
+                , ( "x", encodeBinder x )
                 , ( "b", encodeFormula b )
                 , ( "i", JE.int i )
                 ]
@@ -390,7 +391,7 @@ encodeCertNode node =
             JE.object
                 [ ( "tag", JE.string "NInduct" )
                 , ( "tn", JE.string tn )
-                , ( "vn", JE.string vn )
+                , ( "vn", encodeBinder vn )
                 , ( "b", encodeFormula b )
                 , ( "cv", JE.list (\( c, vs ) -> JE.object [ ( "c", JE.string c ), ( "vs", JE.list JE.string vs ) ]) cv )
                 , ( "idxs", JE.list JE.int idxs )
@@ -430,56 +431,59 @@ decodeCertNode =
                         JD.map NAssume (JD.field "p" decodeFormula)
 
                     "NDischarge" ->
-                        JD.map2 NDischarge (JD.field "p" decodeFormula) (JD.field "i" JD.int)
+                        JD.map2 NDischarge (JD.field "p" decodeFormula) (JD.field "i" safeInt)
 
                     "NModusPonens" ->
-                        JD.map2 NModusPonens (JD.field "i" JD.int) (JD.field "j" JD.int)
+                        JD.map2 NModusPonens (JD.field "i" safeInt) (JD.field "j" safeInt)
 
                     "NAndIntro" ->
-                        JD.map2 NAndIntro (JD.field "i" JD.int) (JD.field "j" JD.int)
+                        JD.map2 NAndIntro (JD.field "i" safeInt) (JD.field "j" safeInt)
 
                     "NAndLeft" ->
-                        JD.map NAndLeft (JD.field "i" JD.int)
+                        JD.map NAndLeft (JD.field "i" safeInt)
 
                     "NAndRight" ->
-                        JD.map NAndRight (JD.field "i" JD.int)
+                        JD.map NAndRight (JD.field "i" safeInt)
 
                     "NOrLeft" ->
-                        JD.map2 NOrLeft (JD.field "q" decodeFormula) (JD.field "i" JD.int)
+                        JD.map2 NOrLeft (JD.field "q" decodeFormula) (JD.field "i" safeInt)
 
                     "NOrRight" ->
-                        JD.map2 NOrRight (JD.field "p" decodeFormula) (JD.field "i" JD.int)
+                        JD.map2 NOrRight (JD.field "p" decodeFormula) (JD.field "i" safeInt)
 
                     "NOrElim" ->
-                        JD.map3 NOrElim (JD.field "i" JD.int) (JD.field "j" JD.int) (JD.field "k" JD.int)
+                        JD.map3 NOrElim (JD.field "i" safeInt) (JD.field "j" safeInt) (JD.field "k" safeInt)
 
                     "NNotIntro" ->
-                        JD.map2 NNotIntro (JD.field "p" decodeFormula) (JD.field "i" JD.int)
+                        JD.map2 NNotIntro (JD.field "p" decodeFormula) (JD.field "i" safeInt)
 
                     "NNotElim" ->
-                        JD.map2 NNotElim (JD.field "i" JD.int) (JD.field "j" JD.int)
+                        JD.map2 NNotElim (JD.field "i" safeInt) (JD.field "j" safeInt)
 
                     "NExFalso" ->
-                        JD.map2 NExFalso (JD.field "q" decodeFormula) (JD.field "i" JD.int)
+                        JD.map2 NExFalso (JD.field "q" decodeFormula) (JD.field "i" safeInt)
 
                     "NRefl" ->
                         JD.map NRefl (JD.field "e" decodeExpr)
 
                     "NSym" ->
-                        JD.map NSym (JD.field "i" JD.int)
+                        JD.map NSym (JD.field "i" safeInt)
 
                     "NTrans" ->
-                        JD.map2 NTrans (JD.field "i" JD.int) (JD.field "j" JD.int)
+                        JD.map2 NTrans (JD.field "i" safeInt) (JD.field "j" safeInt)
 
                     "NCompute" ->
                         JD.map4 NCompute
-                            (JD.field "fl" JD.int)
-                            (JD.field "fr" JD.int)
+                            (JD.field "fl" fuel)
+                            (JD.field "fr" fuel)
                             (JD.field "l" decodeExpr)
                             (JD.field "r" decodeExpr)
 
                     "NStepTotal" ->
                         JD.map NStepTotal (JD.field "e" decodeExpr)
+
+                    "NDelta" ->
+                        JD.map NDelta (JD.field "e" decodeExpr)
 
                     "NStepRaw" ->
                         JD.map NStepRaw (JD.field "e" decodeExpr)
@@ -488,54 +492,57 @@ decodeCertNode =
                         JD.map NEvalRefl (JD.field "e" decodeExpr)
 
                     "NEvalTrans" ->
-                        JD.map2 NEvalTrans (JD.field "i" JD.int) (JD.field "j" JD.int)
+                        JD.map2 NEvalTrans (JD.field "i" safeInt) (JD.field "j" safeInt)
+
+                    "NFinish" ->
+                        JD.map NFinish (JD.field "i" safeInt)
 
                     "NSubst" ->
                         JD.map4 NSubst
                             (JD.field "v" JD.string)
                             (JD.field "t" decodeFormula)
-                            (JD.field "i" JD.int)
-                            (JD.field "j" JD.int)
+                            (JD.field "i" safeInt)
+                            (JD.field "j" safeInt)
 
                     "NCtorDisj" ->
-                        JD.map NCtorDisj (JD.field "i" JD.int)
+                        JD.map NCtorDisj (JD.field "i" safeInt)
 
                     "NCtorInj" ->
-                        JD.map2 NCtorInj (JD.field "f" JD.int) (JD.field "i" JD.int)
+                        JD.map2 NCtorInj (JD.field "f" safeInt) (JD.field "i" safeInt)
 
                     "NForAllIntro" ->
-                        JD.map2 NForAllIntro (JD.field "x" JD.string) (JD.field "i" JD.int)
+                        JD.map2 NForAllIntro (JD.field "x" decodeBinder) (JD.field "i" safeInt)
 
                     "NForAllElim" ->
-                        JD.map2 NForAllElim (JD.field "e" decodeExpr) (JD.field "i" JD.int)
+                        JD.map2 NForAllElim (JD.field "e" decodeExpr) (JD.field "i" safeInt)
 
                     "NExistsIntro" ->
                         JD.map4 NExistsIntro
                             (JD.field "e" decodeExpr)
-                            (JD.field "x" JD.string)
+                            (JD.field "x" decodeBinder)
                             (JD.field "b" decodeFormula)
-                            (JD.field "i" JD.int)
+                            (JD.field "i" safeInt)
 
                     "NInduct" ->
                         JD.map5 NInduct
                             (JD.field "tn" JD.string)
-                            (JD.field "vn" JD.string)
+                            (JD.field "vn" decodeBinder)
                             (JD.field "b" decodeFormula)
                             (JD.field "cv" (JD.list (JD.map2 Tuple.pair (JD.field "c" JD.string) (JD.field "vs" (JD.list JD.string)))))
-                            (JD.field "idxs" (JD.list JD.int))
+                            (JD.field "idxs" (JD.list safeInt))
 
                     "NNatInduct" ->
                         JD.map4 NNatInduct
                             (JD.field "vn" JD.string)
                             (JD.field "b" decodeFormula)
-                            (JD.field "i" JD.int)
-                            (JD.field "j" JD.int)
+                            (JD.field "i" safeInt)
+                            (JD.field "j" safeInt)
 
                     "NBoolCases" ->
                         JD.map3 NBoolCases
                             (JD.field "e" decodeExpr)
-                            (JD.field "i" JD.int)
-                            (JD.field "j" JD.int)
+                            (JD.field "i" safeInt)
+                            (JD.field "j" safeInt)
 
                     "NIntAxiom" ->
                         JD.map NIntAxiom (JD.field "ax" decodeIntAxiom)
@@ -543,6 +550,63 @@ decodeCertNode =
                     other ->
                         JD.fail ("Unknown CertNode tag: " ++ other)
             )
+
+
+encodeBinder : Binder -> JE.Value
+encodeBinder binder =
+    JE.object [ ( "name", JE.string binder.name ), ( "sort", encodeSort binder.sort ) ]
+
+
+decodeBinder : Decoder Binder
+decodeBinder =
+    JD.map2 Binder (JD.field "name" JD.string) (JD.field "sort" decodeSort)
+
+
+encodeSort : Sort -> JE.Value
+encodeSort sort =
+    case sort of
+        Generic x ->
+            JE.object [ ( "var", JE.string x ) ]
+
+        Restricted req x ->
+            JE.object [ ( "require", JE.string (Elm.requirementName req) ), ( "variable", JE.string x ) ]
+
+        Rigid _ _ ->
+            JE.null
+
+        Named n args ->
+            JE.object [ ( "name", JE.string n ), ( "args", JE.list encodeSort args ) ]
+
+        Fields open fs ->
+            JE.object [ ( "row", Maybe.map JE.string open |> Maybe.withDefault JE.null ), ( "fields", JE.list (\( k, t ) -> JE.object [ ( "k", JE.string k ), ( "sort", encodeSort t ) ]) fs ) ]
+
+
+decodeRequirement : Decoder Elm.Requirement
+decodeRequirement =
+    JD.string
+        |> JD.andThen
+            (\name ->
+                [ Elm.Ordered, Elm.Equality, Elm.Appendable, Elm.OrderedAppend, Elm.EqualityAppend ]
+                    |> List.filter (\r -> Elm.requirementName r == name)
+                    |> List.head
+                    |> Maybe.map JD.succeed
+                    |> Maybe.withDefault (JD.fail "Invalid type constraint")
+            )
+
+
+decodeSort : Decoder Sort
+decodeSort =
+    JD.lazy
+        (\() ->
+            JD.oneOf
+                [ JD.map Generic (JD.field "var" JD.string)
+                , JD.map2 Restricted (JD.field "require" decodeRequirement) (JD.field "variable" JD.string)
+                , JD.map2 Named (JD.field "name" JD.string) (JD.field "args" (JD.list decodeSort))
+                , JD.map2 Fields
+                    (JD.field "row" (JD.nullable JD.string))
+                    (JD.field "fields" (JD.list (JD.map2 Tuple.pair (JD.field "k" JD.string) (JD.field "sort" decodeSort))))
+                ]
+        )
 
 
 encodeFormula : Formula -> JE.Value
@@ -556,6 +620,9 @@ encodeFormula formula =
 
         FEq a b ->
             JE.object [ ( "tag", JE.string "FEq" ), ( "a", encodeExpr a ), ( "b", encodeExpr b ) ]
+
+        FReach a b ->
+            JE.object [ ( "tag", JE.string "FReach" ), ( "a", encodeExpr a ), ( "b", encodeExpr b ) ]
 
         FEval a b ->
             JE.object [ ( "tag", JE.string "FEval" ), ( "a", encodeExpr a ), ( "b", encodeExpr b ) ]
@@ -573,10 +640,10 @@ encodeFormula formula =
             JE.object [ ( "tag", JE.string "FImplies" ), ( "p", encodeFormula p ), ( "q", encodeFormula q ) ]
 
         FForAll x p ->
-            JE.object [ ( "tag", JE.string "FForAll" ), ( "x", JE.string x ), ( "p", encodeFormula p ) ]
+            JE.object [ ( "tag", JE.string "FForAll" ), ( "x", encodeBinder x ), ( "p", encodeFormula p ) ]
 
         FExists x p ->
-            JE.object [ ( "tag", JE.string "FExists" ), ( "x", JE.string x ), ( "p", encodeFormula p ) ]
+            JE.object [ ( "tag", JE.string "FExists" ), ( "x", encodeBinder x ), ( "p", encodeFormula p ) ]
 
 
 decodeFormula : Decoder Formula
@@ -596,6 +663,9 @@ decodeFormula =
                             "FEq" ->
                                 JD.map2 FEq (JD.field "a" decodeExpr) (JD.field "b" decodeExpr)
 
+                            "FReach" ->
+                                JD.fail "Raw reachability cannot be supplied as a proposition"
+
                             "FEval" ->
                                 JD.map2 FEval (JD.field "a" decodeExpr) (JD.field "b" decodeExpr)
 
@@ -612,10 +682,10 @@ decodeFormula =
                                 JD.map2 FImplies (JD.field "p" decodeFormula) (JD.field "q" decodeFormula)
 
                             "FForAll" ->
-                                JD.map2 FForAll (JD.field "x" JD.string) (JD.field "p" decodeFormula)
+                                JD.map2 FForAll (JD.field "x" decodeBinder) (JD.field "p" decodeFormula)
 
                             "FExists" ->
-                                JD.map2 FExists (JD.field "x" JD.string) (JD.field "p" decodeFormula)
+                                JD.map2 FExists (JD.field "x" decodeBinder) (JD.field "p" decodeFormula)
 
                             other ->
                                 JD.fail ("Unknown Formula tag: " ++ other)
@@ -779,6 +849,9 @@ decodeIntAxiom =
 encodeExpr : Expr -> JE.Value
 encodeExpr expr =
     case expr of
+        EGlobal name ->
+            JE.object [ ( "tag", JE.string "EGlobal" ), ( "x", JE.string name ) ]
+
         EVar x ->
             JE.object [ ( "tag", JE.string "EVar" ), ( "x", JE.string x ) ]
 
@@ -796,6 +869,13 @@ encodeExpr expr =
 
         EUnit ->
             JE.object [ ( "tag", JE.string "EUnit" ) ]
+
+        ECtor "::" [ _, _ ] ->
+            let
+                ( items, tail ) =
+                    Elm.listSpine expr
+            in
+            JE.object [ ( "tag", JE.string "EList" ), ( "items", JE.list encodeExpr items ), ( "tail", encodeExpr tail ) ]
 
         ECtor c args ->
             JE.object [ ( "tag", JE.string "ECtor" ), ( "c", JE.string c ), ( "args", JE.list encodeExpr args ) ]
@@ -815,8 +895,8 @@ encodeExpr expr =
         EApp f a ->
             JE.object [ ( "tag", JE.string "EApp" ), ( "f", encodeExpr f ), ( "a", encodeExpr a ) ]
 
-        ELet x rhs b ->
-            JE.object [ ( "tag", JE.string "ELet" ), ( "x", JE.string x ), ( "rhs", encodeExpr rhs ), ( "b", encodeExpr b ) ]
+        ELet x signature rhs b ->
+            JE.object [ ( "tag", JE.string "ELet" ), ( "x", JE.string x ), ( "signature", Maybe.map encodeSort signature |> Maybe.withDefault JE.null ), ( "rhs", encodeExpr rhs ), ( "b", encodeExpr b ) ]
 
         EIf c t f ->
             JE.object [ ( "tag", JE.string "EIf" ), ( "c", encodeExpr c ), ( "t", encodeExpr t ), ( "f", encodeExpr f ) ]
@@ -829,7 +909,7 @@ encodeExpr expr =
                 ]
 
         EPrim op args ->
-            JE.object [ ( "tag", JE.string "EPrim" ), ( "op", JE.string (primOpToString op) ), ( "args", JE.list encodeExpr args ) ]
+            JE.object [ ( "tag", JE.string "EPrim" ), ( "op", JE.string (Elm.primName op) ), ( "args", JE.list encodeExpr args ) ]
 
 
 decodeExpr : Decoder Expr
@@ -840,11 +920,17 @@ decodeExpr =
                 |> JD.andThen
                     (\tag ->
                         case tag of
+                            "EGlobal" ->
+                                JD.map EGlobal (JD.field "x" JD.string)
+
+                            "EList" ->
+                                JD.map2 Elm.listFrom (JD.field "items" (JD.list decodeExpr)) (JD.field "tail" decodeExpr)
+
                             "EVar" ->
                                 JD.map EVar (JD.field "x" JD.string)
 
                             "EInt" ->
-                                JD.map EInt (JD.field "n" JD.int)
+                                JD.map EInt (JD.field "n" safeInt)
 
                             "EBool" ->
                                 JD.map EBool (JD.field "b" JD.bool)
@@ -853,16 +939,7 @@ decodeExpr =
                                 JD.map EString (JD.field "s" JD.string)
 
                             "EChar" ->
-                                JD.field "c" JD.string
-                                    |> JD.andThen
-                                        (\s ->
-                                            case String.uncons s of
-                                                Just ( ch, "" ) ->
-                                                    JD.succeed (EChar ch)
-
-                                                _ ->
-                                                    JD.fail "Expected single char"
-                                        )
+                                JD.map EChar (JD.field "c" scalar)
 
                             "EUnit" ->
                                 JD.succeed EUnit
@@ -888,7 +965,7 @@ decodeExpr =
                                 JD.map2 EApp (JD.field "f" decodeExpr) (JD.field "a" decodeExpr)
 
                             "ELet" ->
-                                JD.map3 ELet (JD.field "x" JD.string) (JD.field "rhs" decodeExpr) (JD.field "b" decodeExpr)
+                                JD.map4 ELet (JD.field "x" JD.string) (JD.field "signature" (JD.nullable decodeSort)) (JD.field "rhs" decodeExpr) (JD.field "b" decodeExpr)
 
                             "EIf" ->
                                 JD.map3 EIf (JD.field "c" decodeExpr) (JD.field "t" decodeExpr) (JD.field "f" decodeExpr)
@@ -936,6 +1013,9 @@ encodePattern pat =
         PCtor c ps ->
             JE.object [ ( "tag", JE.string "PCtor" ), ( "c", JE.string c ), ( "ps", JE.list encodePattern ps ) ]
 
+        PRecord fields ->
+            JE.object [ ( "tag", JE.string "PRecord" ), ( "fields", JE.list (\( k, x ) -> JE.object [ ( "k", JE.string k ), ( "x", JE.string x ) ]) fields ) ]
+
         PAs inner x ->
             JE.object [ ( "tag", JE.string "PAs" ), ( "inner", encodePattern inner ), ( "x", JE.string x ) ]
 
@@ -955,7 +1035,7 @@ decodePattern =
                                 JD.map PVar (JD.field "x" JD.string)
 
                             "PInt" ->
-                                JD.map PInt (JD.field "n" JD.int)
+                                JD.map PInt (JD.field "n" safeInt)
 
                             "PBool" ->
                                 JD.map PBool (JD.field "b" JD.bool)
@@ -964,22 +1044,16 @@ decodePattern =
                                 JD.map PString (JD.field "s" JD.string)
 
                             "PChar" ->
-                                JD.field "c" JD.string
-                                    |> JD.andThen
-                                        (\s ->
-                                            case String.uncons s of
-                                                Just ( ch, "" ) ->
-                                                    JD.succeed (PChar ch)
-
-                                                _ ->
-                                                    JD.fail "Expected single char"
-                                        )
+                                JD.map PChar (JD.field "c" scalar)
 
                             "PUnit" ->
                                 JD.succeed PUnit
 
                             "PCtor" ->
                                 JD.map2 PCtor (JD.field "c" JD.string) (JD.field "ps" (JD.list decodePattern))
+
+                            "PRecord" ->
+                                JD.map PRecord (JD.field "fields" (JD.list (JD.map2 Tuple.pair (JD.field "k" JD.string) (JD.field "x" JD.string))))
 
                             "PAs" ->
                                 JD.map2 PAs (JD.field "inner" decodePattern) (JD.field "x" JD.string)
@@ -988,61 +1062,6 @@ decodePattern =
                                 JD.fail ("Unknown Pattern tag: " ++ other)
                     )
         )
-
-
-primOpToString : PrimOp -> String
-primOpToString op =
-    case op of
-        PAdd ->
-            "PAdd"
-
-        PSub ->
-            "PSub"
-
-        PMul ->
-            "PMul"
-
-        PIntDiv ->
-            "PIntDiv"
-
-        PModBy ->
-            "PModBy"
-
-        PNeg ->
-            "PNeg"
-
-        PEq ->
-            "PEq"
-
-        PNeq ->
-            "PNeq"
-
-        PLt ->
-            "PLt"
-
-        PLe ->
-            "PLe"
-
-        PGt ->
-            "PGt"
-
-        PGe ->
-            "PGe"
-
-        PAnd ->
-            "PAnd"
-
-        POr ->
-            "POr"
-
-        PNot ->
-            "PNot"
-
-        PAppend ->
-            "PAppend"
-
-        PStrLen ->
-            "PStrLen"
 
 
 decodePrimOp : Decoder PrimOp

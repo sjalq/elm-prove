@@ -31,17 +31,17 @@ runAll seedInt =
                 ]
 
         Plain runners ->
-            runRunners runners
+            runRunners True runners
 
         Only runners ->
-            runRunners runners
+            runRunners False runners
 
         Skipping runners ->
-            runRunners runners
+            runRunners False runners
 
 
-runRunners : List Test.Runner.Runner -> JE.Value
-runRunners runners =
+runRunners : Bool -> List Test.Runner.Runner -> JE.Value
+runRunners complete runners =
     let
         evalOne r =
             let
@@ -67,10 +67,19 @@ runRunners runners =
             List.map evalOne runners
 
         allOk =
-            not (List.isEmpty results) && List.all .passed results
+            complete && not (List.isEmpty results) && List.all .passed results
     in
     JE.object
         [ ( "ok", JE.bool allOk )
+        , ( "error"
+          , JE.string
+                (if complete then
+                    ""
+
+                 else
+                    "Test.only or Test.skip excluded tests"
+                )
+          )
         , ( "results"
           , JE.list
                 (\r ->

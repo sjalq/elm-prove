@@ -1,16 +1,22 @@
 module Prover.Elm exposing
-    ( CtorDecl
+    ( Binder
+    , CtorDecl
     , Expr(..)
     , FuncDecl
     , Pattern(..)
     , PrimOp(..)
     , Program
+    , Requirement(..)
+    , Sort(..)
     , TypeDecl
     , addFunc
     , addType
     , admitStructural
+    , dependenciesTotal
     , emptyProgram
+    , equivalent
     , exprToString
+    , fieldNamesUnique
     , freeVars
     , hasMutualCycle
     , headsDistinct
@@ -18,14 +24,26 @@ module Prover.Elm exposing
     , isStructurallyTerminating
     , isTotalExpr
     , isValue
+    , listFrom
+    , listSpine
     , matchPattern
+    , patternVars
     , preludeProgram
+    , primName
+    , recursionDescends
+    , requirementName
+    , safeArithmetic
     , safeMax
     , safeMin
+    , sortKey
     , stepRaw
     , stepTotal
+    , structuralKey
     , subst
     , substMany
+    , validFuel
+    , variable
+    , withinTermBudget
     )
 
 {-| Core Elm expression AST, capture-avoiding substitution, exact 53-bit
@@ -44,7 +62,6 @@ import Set exposing (Set)
 type alias CtorDecl =
     { name : String
     , arity : Int
-    , recFields : List Int
     }
 
 
@@ -62,9 +79,58 @@ type alias FuncDecl =
     }
 
 
+{-| Types in the first-order core. Type variables in a global signature are
+instantiated freshly at every use. A binder always carries its own sort.
+-}
+type Sort
+    = Named String (List Sort)
+    | Generic String
+    | Restricted Requirement String
+    | Rigid (Maybe Requirement) String
+    | Fields (Maybe String) (List ( String, Sort ))
+
+
+{-| Primitive operations restrict how a polymorphic value may be
+instantiated. These constraints travel with inferred type schemes.
+-}
+type Requirement
+    = Ordered
+    | Equality
+    | Appendable
+    | OrderedAppend
+    | EqualityAppend
+
+
+requirementName : Requirement -> String
+requirementName requirement =
+    case requirement of
+        Ordered ->
+            "comparable"
+
+        Equality ->
+            "equatable"
+
+        Appendable ->
+            "appendable"
+
+        OrderedAppend ->
+            "compappend"
+
+        EqualityAppend ->
+            "eqappend"
+
+
+type alias Binder =
+    { name : String
+    , sort : Sort
+    }
+
+
 type alias Program =
     { types : Dict String TypeDecl
     , funcs : Dict String FuncDecl
+    , signatures : Dict String Sort
+    , constructors : Dict String Sort
     }
 
 
@@ -98,10 +164,12 @@ type Pattern
     | PUnit
     | PCtor String (List Pattern)
     | PAs Pattern String
+    | PRecord (List ( String, String ))
 
 
 type Expr
     = EVar String
+    | EGlobal String
     | EInt Int
     | EBool Bool
     | EString String
@@ -113,7 +181,7 @@ type Expr
     | EUpdate Expr (List ( String, Expr ))
     | ELam String Expr
     | EApp Expr Expr
-    | ELet String Expr Expr
+    | ELet String (Maybe Sort) Expr Expr
     | EIf Expr Expr Expr
     | ECase Expr (List ( Pattern, Expr ))
     | EPrim PrimOp (List Expr)
@@ -134,10 +202,49 @@ isSafeInt n =
     n >= safeMin && n <= safeMax
 
 
+{-| Fuel is supplied by untrusted certificates. The per-chain bound limits
+both the number of intermediate terms and the expanded LCF trace.
+-}
+validFuel : Int -> Bool
+validFuel n =
+    n >= 0 && n <= 65536
+
+
+variable : String -> Bool
+variable name =
+    not (String.isEmpty name || String.contains "." name)
+
+
+fieldNamesUnique : List ( String, a ) -> Bool
+fieldNamesUnique fields =
+    Set.size (Set.fromList (List.map Tuple.first fields)) == List.length fields
+
+
+listSpine : Expr -> ( List Expr, Expr )
+listSpine expr =
+    let
+        collect rev current =
+            case current of
+                ECtor "::" [ h, t ] ->
+                    collect (h :: rev) t
+
+                _ ->
+                    ( List.reverse rev, current )
+    in
+    collect [] expr
+
+
+listFrom : List Expr -> Expr -> Expr
+listFrom items tail =
+    List.foldr (\h t -> ECtor "::" [ h, t ]) tail items
+
+
 emptyProgram : Program
 emptyProgram =
     { types = Dict.empty
     , funcs = Dict.empty
+    , signatures = Dict.empty
+    , constructors = Dict.empty
     }
 
 
@@ -151,6 +258,42 @@ addFunc decl prog =
     { prog | funcs = Dict.insert decl.name decl prog.funcs }
 
 
+{-| A collection has a nominal public type even during reduction. Only
+its private implementation uses a list. Keeping this boundary in the AST
+lets the kernel type-check every individual transition, including nested
+reductions such as a dictionary passed to another function.
+-}
+addCollection : String -> List String -> Bool -> FuncDecl -> Program -> Program
+addCollection tag inputs packed fn prog =
+    let
+        internal =
+            "$" ++ fn.name
+
+        argument name =
+            if List.member name inputs then
+                EVar ("$items_" ++ name)
+
+            else
+                EVar name
+
+        call =
+            List.foldl (\name f -> EApp f (argument name)) (EGlobal internal) fn.params
+
+        unpack name body =
+            ECase (EVar name) [ ( PCtor tag [ PVar ("$items_" ++ name) ], body ) ]
+
+        implementation =
+            if packed then
+                ECtor tag [ call ]
+
+            else
+                call
+    in
+    prog
+        |> addFunc { fn | name = internal }
+        |> addFunc { fn | body = List.foldr unpack implementation inputs }
+
+
 {-| Standard Elm prelude types and pure algebraic models of core functions.
 -}
 preludeProgram : Program
@@ -159,57 +302,75 @@ preludeProgram =
         |> addType
             { name = "Bool"
             , ctors =
-                [ { name = "True", arity = 0, recFields = [] }
-                , { name = "False", arity = 0, recFields = [] }
+                [ { name = "True", arity = 0 }
+                , { name = "False", arity = 0 }
                 ]
             }
         |> addType
             { name = "Unit"
-            , ctors = [ { name = "()", arity = 0, recFields = [] } ]
+            , ctors = [ { name = "()", arity = 0 } ]
             }
         |> addType
             { name = "Nat"
             , ctors =
-                [ { name = "Zero", arity = 0, recFields = [] }
-                , { name = "Succ", arity = 1, recFields = [ 0 ] }
+                [ { name = "Zero", arity = 0 }
+                , { name = "Succ", arity = 1 }
                 ]
             }
         |> addType
             { name = "List"
             , ctors =
-                [ { name = "[]", arity = 0, recFields = [] }
-                , { name = "::", arity = 2, recFields = [ 1 ] }
+                [ { name = "[]", arity = 0 }
+                , { name = "::", arity = 2 }
                 ]
             }
         |> addType
             { name = "Maybe"
             , ctors =
-                [ { name = "Nothing", arity = 0, recFields = [] }
-                , { name = "Just", arity = 1, recFields = [] }
+                [ { name = "Nothing", arity = 0 }
+                , { name = "Just", arity = 1 }
                 ]
             }
         |> addType
             { name = "Result"
             , ctors =
-                [ { name = "Err", arity = 1, recFields = [] }
-                , { name = "Ok", arity = 1, recFields = [] }
+                [ { name = "Err", arity = 1 }
+                , { name = "Ok", arity = 1 }
                 ]
             }
         |> addType
             { name = "Order"
             , ctors =
-                [ { name = "LT", arity = 0, recFields = [] }
-                , { name = "EQ", arity = 0, recFields = [] }
-                , { name = "GT", arity = 0, recFields = [] }
+                [ { name = "LT", arity = 0 }
+                , { name = "EQ", arity = 0 }
+                , { name = "GT", arity = 0 }
                 ]
             }
         |> addType
             { name = "Pair"
-            , ctors = [ { name = "Pair", arity = 2, recFields = [] } ]
+            , ctors = [ { name = "Pair", arity = 2 } ]
             }
         |> addType
             { name = "Triple"
-            , ctors = [ { name = "Triple", arity = 3, recFields = [] } ]
+            , ctors = [ { name = "Triple", arity = 3 } ]
+            }
+        |> addFunc
+            { name = "Basics.modBy"
+            , params = [ "modulus", "value" ]
+            , body = EPrim PModBy [ EVar "modulus", EVar "value" ]
+            , isTotal = False
+            }
+        |> addFunc
+            { name = "Basics.negate"
+            , params = [ "value" ]
+            , body = EPrim PNeg [ EVar "value" ]
+            , isTotal = True
+            }
+        |> addFunc
+            { name = "String.length"
+            , params = [ "s" ]
+            , body = EPrim PStrLen [ EVar "s" ]
+            , isTotal = True
             }
         |> addFunc
             { name = "Basics.not"
@@ -321,7 +482,7 @@ preludeProgram =
                 ECase (EVar "xs")
                     [ ( PCtor "[]" [], EVar "ys" )
                     , ( PCtor "::" [ PVar "h", PVar "t" ]
-                      , ECtor "::" [ EVar "h", EApp (EApp (EVar "List.append") (EVar "t")) (EVar "ys") ]
+                      , ECtor "::" [ EVar "h", EApp (EApp (EGlobal "List.append") (EVar "t")) (EVar "ys") ]
                       )
                     ]
             , isTotal = True
@@ -333,7 +494,7 @@ preludeProgram =
                 ECase (EVar "xs")
                     [ ( PCtor "[]" [], EInt 0 )
                     , ( PCtor "::" [ PWild, PVar "t" ]
-                      , EPrim PAdd [ EInt 1, EApp (EVar "List.length") (EVar "t") ]
+                      , EPrim PAdd [ EInt 1, EApp (EGlobal "List.length") (EVar "t") ]
                       )
                     ]
             , isTotal = True
@@ -347,7 +508,7 @@ preludeProgram =
                     , ( PCtor "::" [ PVar "h", PVar "t" ]
                       , ECtor "::"
                             [ EApp (EVar "f") (EVar "h")
-                            , EApp (EApp (EVar "List.map") (EVar "f")) (EVar "t")
+                            , EApp (EApp (EGlobal "List.map") (EVar "f")) (EVar "t")
                             ]
                       )
                     ]
@@ -362,7 +523,7 @@ preludeProgram =
                     , ( PCtor "::" [ PVar "h", PVar "t" ]
                       , EApp
                             (EApp
-                                (EApp (EVar "List.foldl") (EVar "f"))
+                                (EApp (EGlobal "List.foldl") (EVar "f"))
                                 (EApp (EApp (EVar "f") (EVar "h")) (EVar "acc"))
                             )
                             (EVar "t")
@@ -378,8 +539,8 @@ preludeProgram =
                     [ ( PCtor "[]" [], ECtor "[]" [] )
                     , ( PCtor "::" [ PVar "h", PVar "t" ]
                       , EIf (EApp (EVar "p") (EVar "h"))
-                            (ECtor "::" [ EVar "h", EApp (EApp (EVar "List.filter") (EVar "p")) (EVar "t") ])
-                            (EApp (EApp (EVar "List.filter") (EVar "p")) (EVar "t"))
+                            (ECtor "::" [ EVar "h", EApp (EApp (EGlobal "List.filter") (EVar "p")) (EVar "t") ])
+                            (EApp (EApp (EGlobal "List.filter") (EVar "p")) (EVar "t"))
                       )
                     ]
             , isTotal = True
@@ -393,7 +554,7 @@ preludeProgram =
                     , ( PCtor "::" [ PVar "h", PVar "t" ]
                       , EIf (EPrim PEq [ EVar "x", EVar "h" ])
                             (EBool True)
-                            (EApp (EApp (EVar "List.member") (EVar "x")) (EVar "t"))
+                            (EApp (EApp (EGlobal "List.member") (EVar "x")) (EVar "t"))
                       )
                     ]
             , isTotal = True
@@ -414,7 +575,7 @@ preludeProgram =
             , body =
                 EApp
                     (EApp
-                        (EApp (EVar "List.foldl")
+                        (EApp (EGlobal "List.foldl")
                             (ELam "h" (ELam "acc" (ECtor "::" [ EVar "h", EVar "acc" ])))
                         )
                         (ECtor "[]" [])
@@ -429,7 +590,7 @@ preludeProgram =
                 ECase (EVar "xs")
                     [ ( PCtor "[]" [], EVar "acc" )
                     , ( PCtor "::" [ PVar "h", PVar "t" ]
-                      , EApp (EApp (EVar "f") (EVar "h")) (EApp (EApp (EApp (EVar "List.foldr") (EVar "f")) (EVar "acc")) (EVar "t"))
+                      , EApp (EApp (EVar "f") (EVar "h")) (EApp (EApp (EApp (EGlobal "List.foldr") (EVar "f")) (EVar "acc")) (EVar "t"))
                       )
                     ]
             , isTotal = True
@@ -441,7 +602,7 @@ preludeProgram =
                 ECase (EVar "xs")
                     [ ( PCtor "[]" [], EBool True )
                     , ( PCtor "::" [ PVar "h", PVar "t" ]
-                      , EPrim PAnd [ EApp (EVar "p") (EVar "h"), EApp (EApp (EVar "List.all") (EVar "p")) (EVar "t") ]
+                      , EPrim PAnd [ EApp (EVar "p") (EVar "h"), EApp (EApp (EGlobal "List.all") (EVar "p")) (EVar "t") ]
                       )
                     ]
             , isTotal = True
@@ -453,7 +614,7 @@ preludeProgram =
                 ECase (EVar "xs")
                     [ ( PCtor "[]" [], EBool False )
                     , ( PCtor "::" [ PVar "h", PVar "t" ]
-                      , EPrim POr [ EApp (EVar "p") (EVar "h"), EApp (EApp (EVar "List.any") (EVar "p")) (EVar "t") ]
+                      , EPrim POr [ EApp (EVar "p") (EVar "h"), EApp (EApp (EGlobal "List.any") (EVar "p")) (EVar "t") ]
                       )
                     ]
             , isTotal = True
@@ -467,10 +628,10 @@ preludeProgram =
                     , ( PCtor "::" [ PVar "h", PVar "t" ]
                       , ECase (EApp (EVar "f") (EVar "h"))
                             [ ( PCtor "Just" [ PVar "v" ]
-                              , ECtor "::" [ EVar "v", EApp (EApp (EVar "List.filterMap") (EVar "f")) (EVar "t") ]
+                              , ECtor "::" [ EVar "v", EApp (EApp (EGlobal "List.filterMap") (EVar "f")) (EVar "t") ]
                               )
                             , ( PCtor "Nothing" []
-                              , EApp (EApp (EVar "List.filterMap") (EVar "f")) (EVar "t")
+                              , EApp (EApp (EGlobal "List.filterMap") (EVar "f")) (EVar "t")
                               )
                             ]
                       )
@@ -484,8 +645,8 @@ preludeProgram =
                 ECase (EVar "xs")
                     [ ( PCtor "[]" [], ECtor "[]" [] )
                     , ( PCtor "::" [ PVar "h", PVar "t" ]
-                      , EApp (EApp (EVar "List.append") (EApp (EVar "f") (EVar "h")))
-                            (EApp (EApp (EVar "List.concatMap") (EVar "f")) (EVar "t"))
+                      , EApp (EApp (EGlobal "List.append") (EApp (EVar "f") (EVar "h")))
+                            (EApp (EApp (EGlobal "List.concatMap") (EVar "f")) (EVar "t"))
                       )
                     ]
             , isTotal = True
@@ -509,7 +670,7 @@ preludeProgram =
                     (ECase (EVar "xs")
                         [ ( PCtor "[]" [], ECtor "[]" [] )
                         , ( PCtor "::" [ PVar "h", PVar "t" ]
-                          , ECtor "::" [ EVar "h", EApp (EApp (EVar "List.take") (EPrim PSub [ EVar "n", EInt 1 ])) (EVar "t") ]
+                          , ECtor "::" [ EVar "h", EApp (EApp (EGlobal "List.take") (EPrim PSub [ EVar "n", EInt 1 ])) (EVar "t") ]
                           )
                         ]
                     )
@@ -524,7 +685,7 @@ preludeProgram =
                     (ECase (EVar "xs")
                         [ ( PCtor "[]" [], ECtor "[]" [] )
                         , ( PCtor "::" [ PWild, PVar "t" ]
-                          , EApp (EApp (EVar "List.drop") (EPrim PSub [ EVar "n", EInt 1 ])) (EVar "t")
+                          , EApp (EApp (EGlobal "List.drop") (EPrim PSub [ EVar "n", EInt 1 ])) (EVar "t")
                           )
                         ]
                     )
@@ -542,7 +703,7 @@ preludeProgram =
                             , ( PCtor "::" [ PVar "y", PVar "yt" ]
                               , ECtor "::"
                                     [ EApp (EApp (EVar "f") (EVar "x")) (EVar "y")
-                                    , EApp (EApp (EApp (EVar "List.map2") (EVar "f")) (EVar "xt")) (EVar "yt")
+                                    , EApp (EApp (EApp (EGlobal "List.map2") (EVar "f")) (EVar "xt")) (EVar "yt")
                                     ]
                               )
                             ]
@@ -553,157 +714,209 @@ preludeProgram =
         |> addFunc
             { name = "List.indexedMap"
             , params = [ "f", "xs" ]
-            , body = EApp (EApp (EApp (EVar "List.indexedMapFrom") (EInt 0)) (EVar "f")) (EVar "xs")
+            , body = EApp (EApp (EApp (EGlobal "$List.indexedMapFrom") (EVar "f")) (EInt 0)) (EVar "xs")
             , isTotal = True
             }
         |> addFunc
-            { name = "List.indexedMapFrom"
-            , params = [ "i", "f", "xs" ]
+            { name = "$List.indexedMapFrom"
+            , params = [ "f", "i", "xs" ]
             , body =
                 ECase (EVar "xs")
                     [ ( PCtor "[]" [], ECtor "[]" [] )
                     , ( PCtor "::" [ PVar "h", PVar "t" ]
                       , ECtor "::"
                             [ EApp (EApp (EVar "f") (EVar "i")) (EVar "h")
-                            , EApp (EApp (EApp (EVar "List.indexedMapFrom") (EPrim PAdd [ EVar "i", EInt 1 ])) (EVar "f")) (EVar "t")
+                            , EApp (EApp (EApp (EGlobal "$List.indexedMapFrom") (EVar "f")) (EPrim PAdd [ EVar "i", EInt 1 ])) (EVar "t")
                             ]
                       )
                     ]
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Set"
+            [ "s" ]
+            False
+            { name = "Set.toList"
+            , params = [ "s" ]
+            , body = EVar "s"
+            , isTotal = True
+            }
+        |> addCollection "$Set"
+            []
+            True
             { name = "Set.singleton"
             , params = [ "k" ]
             , body = ECtor "::" [ EVar "k", ECtor "[]" [] ]
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Set"
+            [ "s" ]
+            False
             { name = "Set.isEmpty"
             , params = [ "s" ]
-            , body = EApp (EVar "List.isEmpty") (EVar "s")
+            , body = EApp (EGlobal "List.isEmpty") (EVar "s")
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Set"
+            [ "s" ]
+            False
             { name = "Set.size"
             , params = [ "s" ]
-            , body = EApp (EVar "List.length") (EVar "s")
+            , body = EApp (EGlobal "List.length") (EVar "s")
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Set"
+            []
+            True
             { name = "Set.fromList"
             , params = [ "xs" ]
             , body =
                 EApp
                     (EApp
-                        (EApp (EVar "List.foldl") (ELam "x" (ELam "acc" (EApp (EApp (EVar "Set.insert") (EVar "x")) (EVar "acc")))))
+                        (EApp (EGlobal "List.foldl") (ELam "x" (ELam "acc" (EApp (EApp (EGlobal "$Set.insert") (EVar "x")) (EVar "acc")))))
                         (ECtor "[]" [])
                     )
                     (EVar "xs")
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Set"
+            [ "a", "b" ]
+            True
             { name = "Set.diff"
             , params = [ "a", "b" ]
             , body =
                 EApp
-                    (EApp (EVar "List.filter")
-                        (ELam "x" (EPrim PNot [ EApp (EApp (EVar "Set.member") (EVar "x")) (EVar "b") ]))
+                    (EApp (EGlobal "List.filter")
+                        (ELam "x" (EPrim PNot [ EApp (EApp (EGlobal "$Set.member") (EVar "x")) (EVar "b") ]))
                     )
                     (EVar "a")
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Set"
+            [ "a", "b" ]
+            True
             { name = "Set.intersect"
             , params = [ "a", "b" ]
             , body =
                 EApp
-                    (EApp (EVar "List.filter")
-                        (ELam "x" (EApp (EApp (EVar "Set.member") (EVar "x")) (EVar "b")))
+                    (EApp (EGlobal "List.filter")
+                        (ELam "x" (EApp (EApp (EGlobal "$Set.member") (EVar "x")) (EVar "b")))
                     )
                     (EVar "a")
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Set"
+            [ "s" ]
+            False
             { name = "Set.foldl"
             , params = [ "f", "acc", "s" ]
-            , body = EApp (EApp (EApp (EVar "List.foldl") (EVar "f")) (EVar "acc")) (EVar "s")
+            , body = EApp (EApp (EApp (EGlobal "List.foldl") (EVar "f")) (EVar "acc")) (EVar "s")
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Dict"
+            [ "d" ]
+            False
             { name = "Dict.values"
             , params = [ "d" ]
             , body =
                 EApp
-                    (EApp (EVar "List.map") (ELam "p" (EApp (EVar "Tuple.second") (EVar "p"))))
+                    (EApp (EGlobal "List.map") (ELam "p" (EApp (EGlobal "Tuple.second") (EVar "p"))))
                     (EVar "d")
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Set"
+            []
+            True
             { name = "Set.empty"
             , params = []
             , body = ECtor "[]" []
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Set"
+            [ "s" ]
+            False
             { name = "Set.member"
             , params = [ "k", "s" ]
-            , body = EApp (EApp (EVar "List.member") (EVar "k")) (EVar "s")
+            , body = EApp (EApp (EGlobal "List.member") (EVar "k")) (EVar "s")
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Set"
+            [ "s" ]
+            True
             { name = "Set.insert"
             , params = [ "k", "s" ]
             , body =
-                EIf (EApp (EApp (EVar "List.member") (EVar "k")) (EVar "s"))
-                    (EVar "s")
-                    (ECtor "::" [ EVar "k", EVar "s" ])
+                ECase (EVar "s")
+                    [ ( PCtor "[]" [], ECtor "::" [ EVar "k", EVar "s" ] )
+                    , ( PCtor "::" [ PVar "h", PVar "t" ]
+                      , EIf (EPrim PLt [ EVar "k", EVar "h" ])
+                            (ECtor "::" [ EVar "k", EVar "s" ])
+                            (EIf (EPrim PEq [ EVar "k", EVar "h" ])
+                                (EVar "s")
+                                (ECtor "::" [ EVar "h", EApp (EApp (EGlobal "$Set.insert") (EVar "k")) (EVar "t") ])
+                            )
+                      )
+                    ]
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Set"
+            [ "s" ]
+            True
             { name = "Set.remove"
             , params = [ "k", "s" ]
             , body =
                 EApp
-                    (EApp (EVar "List.filter")
+                    (EApp (EGlobal "List.filter")
                         (ELam "x" (EPrim PNeq [ EVar "x", EVar "k" ]))
                     )
                     (EVar "s")
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Set"
+            [ "a", "b" ]
+            True
             { name = "Set.union"
             , params = [ "a", "b" ]
             , body =
                 EApp
-                    (EApp (EApp (EVar "List.foldl") (ELam "x" (ELam "acc" (EApp (EApp (EVar "Set.insert") (EVar "x")) (EVar "acc"))))) (EVar "b"))
+                    (EApp (EApp (EGlobal "List.foldl") (ELam "x" (ELam "acc" (EApp (EApp (EGlobal "$Set.insert") (EVar "x")) (EVar "acc"))))) (EVar "b"))
                     (EVar "a")
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Dict"
+            []
+            True
             { name = "Dict.empty"
             , params = []
             , body = ECtor "[]" []
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Dict"
+            []
+            True
             { name = "Dict.singleton"
             , params = [ "k", "v" ]
             , body = ECtor "::" [ ECtor "Pair" [ EVar "k", EVar "v" ], ECtor "[]" [] ]
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Dict"
+            [ "d" ]
+            False
             { name = "Dict.isEmpty"
             , params = [ "d" ]
-            , body = EApp (EVar "List.isEmpty") (EVar "d")
+            , body = EApp (EGlobal "List.isEmpty") (EVar "d")
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Dict"
+            [ "d" ]
+            False
             { name = "Dict.toList"
             , params = [ "d" ]
             , body = EVar "d"
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Dict"
+            [ "d" ]
+            False
             { name = "Dict.get"
             , params = [ "k", "d" ]
             , body =
@@ -712,22 +925,44 @@ preludeProgram =
                     , ( PCtor "::" [ PCtor "Pair" [ PVar "ek", PVar "ev" ], PVar "rest" ]
                       , EIf (EPrim PEq [ EVar "k", EVar "ek" ])
                             (ECtor "Just" [ EVar "ev" ])
-                            (EApp (EApp (EVar "Dict.get") (EVar "k")) (EVar "rest"))
+                            (EApp (EApp (EGlobal "$Dict.get") (EVar "k")) (EVar "rest"))
                       )
                     ]
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Dict"
+            [ "d" ]
+            True
             { name = "Dict.insert"
             , params = [ "k", "v", "d" ]
             , body =
-                ECtor "::"
-                    [ ECtor "Pair" [ EVar "k", EVar "v" ]
-                    , EApp (EApp (EVar "Dict.remove") (EVar "k")) (EVar "d")
+                let
+                    entry =
+                        ECtor "Pair" [ EVar "k", EVar "v" ]
+
+                    prepend =
+                        ECtor "::" [ entry, EVar "d" ]
+                in
+                ECase (EVar "d")
+                    [ ( PCtor "[]" [], prepend )
+                    , ( PCtor "::" [ PCtor "Pair" [ PVar "ek", PVar "ev" ], PVar "rest" ]
+                      , EIf (EPrim PLt [ EVar "k", EVar "ek" ])
+                            prepend
+                            (EIf (EPrim PEq [ EVar "k", EVar "ek" ])
+                                (ECtor "::" [ entry, EVar "rest" ])
+                                (ECtor "::"
+                                    [ ECtor "Pair" [ EVar "ek", EVar "ev" ]
+                                    , EApp (EApp (EApp (EGlobal "$Dict.insert") (EVar "k")) (EVar "v")) (EVar "rest")
+                                    ]
+                                )
+                            )
+                      )
                     ]
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Dict"
+            [ "d" ]
+            True
             { name = "Dict.remove"
             , params = [ "k", "d" ]
             , body =
@@ -735,51 +970,63 @@ preludeProgram =
                     [ ( PCtor "[]" [], ECtor "[]" [] )
                     , ( PCtor "::" [ PCtor "Pair" [ PVar "ek", PVar "ev" ], PVar "rest" ]
                       , EIf (EPrim PEq [ EVar "k", EVar "ek" ])
-                            (EApp (EApp (EVar "Dict.remove") (EVar "k")) (EVar "rest"))
+                            (EApp (EApp (EGlobal "$Dict.remove") (EVar "k")) (EVar "rest"))
                             (ECtor "::"
                                 [ ECtor "Pair" [ EVar "ek", EVar "ev" ]
-                                , EApp (EApp (EVar "Dict.remove") (EVar "k")) (EVar "rest")
+                                , EApp (EApp (EGlobal "$Dict.remove") (EVar "k")) (EVar "rest")
                                 ]
                             )
                       )
                     ]
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Dict"
+            [ "d" ]
+            False
             { name = "Dict.member"
             , params = [ "k", "d" ]
             , body =
-                ECase (EApp (EApp (EVar "Dict.get") (EVar "k")) (EVar "d"))
+                ECase (EApp (EApp (EGlobal "$Dict.get") (EVar "k")) (EVar "d"))
                     [ ( PCtor "Just" [ PWild ], EBool True )
                     , ( PCtor "Nothing" [], EBool False )
                     ]
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Array"
+            []
+            True
             { name = "Array.empty"
             , params = []
             , body = ECtor "[]" []
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Array"
+            [ "arr" ]
+            False
             { name = "Array.length"
             , params = [ "arr" ]
-            , body = EApp (EVar "List.length") (EVar "arr")
+            , body = EApp (EGlobal "List.length") (EVar "arr")
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Array"
+            [ "arr" ]
+            True
             { name = "Array.push"
             , params = [ "x", "arr" ]
-            , body = EApp (EApp (EVar "List.append") (EVar "arr")) (ECtor "::" [ EVar "x", ECtor "[]" [] ])
+            , body = EApp (EApp (EGlobal "List.append") (EVar "arr")) (ECtor "::" [ EVar "x", ECtor "[]" [] ])
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Array"
+            [ "arr" ]
+            True
             { name = "Array.map"
             , params = [ "f", "arr" ]
-            , body = EApp (EApp (EVar "List.map") (EVar "f")) (EVar "arr")
+            , body = EApp (EApp (EGlobal "List.map") (EVar "f")) (EVar "arr")
             , isTotal = True
             }
-        |> addFunc
+        |> addCollection "$Array"
+            [ "arr" ]
+            False
             { name = "Array.get"
             , params = [ "i", "arr" ]
             , body =
@@ -790,10 +1037,50 @@ preludeProgram =
                         , ( PCtor "::" [ PVar "h", PVar "t" ]
                           , EIf (EPrim PEq [ EVar "i", EInt 0 ])
                                 (ECtor "Just" [ EVar "h" ])
-                                (EApp (EApp (EVar "Array.get") (EPrim PSub [ EVar "i", EInt 1 ])) (EVar "t"))
+                                (EApp (EApp (EGlobal "$Array.get") (EPrim PSub [ EVar "i", EInt 1 ])) (EVar "t"))
                           )
                         ]
                     )
+            , isTotal = True
+            }
+        |> addCollection "$Dict"
+            []
+            True
+            { name = "Dict.fromList"
+            , params = [ "xs" ]
+            , body =
+                EApp
+                    (EApp
+                        (EApp (EGlobal "List.foldl")
+                            (ELam "p" (ELam "d" (ECase (EVar "p") [ ( PCtor "Pair" [ PVar "k", PVar "v" ], EApp (EApp (EApp (EGlobal "$Dict.insert") (EVar "k")) (EVar "v")) (EVar "d") ) ])))
+                        )
+                        (ECtor "[]" [])
+                    )
+                    (EVar "xs")
+            , isTotal = True
+            }
+        |> addCollection "$Dict"
+            [ "d" ]
+            False
+            { name = "Dict.keys"
+            , params = [ "d" ]
+            , body = EApp (EApp (EGlobal "List.map") (EGlobal "Tuple.first")) (EVar "d")
+            , isTotal = True
+            }
+        |> addCollection "$Dict"
+            [ "d" ]
+            False
+            { name = "Dict.size"
+            , params = [ "d" ]
+            , body = EApp (EGlobal "List.length") (EVar "d")
+            , isTotal = True
+            }
+        |> addCollection "$Set"
+            [ "s" ]
+            True
+            { name = "Set.filter"
+            , params = [ "f", "s" ]
+            , body = EApp (EApp (EGlobal "List.filter") (EVar "f")) (EVar "s")
             , isTotal = True
             }
 
@@ -807,12 +1094,15 @@ isValue : Program -> Expr -> Bool
 isValue prog expr =
     case expr of
         EVar name ->
+            variable name
+
+        EGlobal name ->
             case Dict.get name prog.funcs of
                 Just f ->
                     not (List.isEmpty f.params)
 
                 Nothing ->
-                    True
+                    False
 
         EInt _ ->
             True
@@ -832,11 +1122,18 @@ isValue prog expr =
         ELam _ _ ->
             True
 
+        ECtor "::" [ h, t ] ->
+            if isValue prog h then
+                isValue prog t
+
+            else
+                False
+
         ECtor _ args ->
             List.all (\a -> isValue prog a) args
 
         ERecord fields ->
-            List.all (\( _, v ) -> isValue prog v) fields
+            fieldNamesUnique fields && List.all (\( _, v ) -> isValue prog v) fields
 
         EApp fn arg ->
             isValue prog fn && isValue prog arg && isUnderApplied prog expr
@@ -852,7 +1149,7 @@ isUnderApplied prog expr =
             unrollApp expr
     in
     case head of
-        EVar fname ->
+        EGlobal fname ->
             case Dict.get fname prog.funcs of
                 Just f ->
                     List.length args < List.length f.params
@@ -873,122 +1170,350 @@ higher-order calls with unknown function variables.
 -}
 isTotalExpr : Program -> Expr -> Bool
 isTotalExpr prog expr =
+    defined prog Nothing expr
+
+
+{-| A recursive edge may be assumed total only inside the dependency check
+for the very declaration whose descent is being proved. Every other edge
+must already have been admitted.
+-}
+dependenciesTotal : Program -> FuncDecl -> Bool
+dependenciesTotal prog fn =
+    Set.isEmpty (Set.diff (Set.filter variable (freeVars fn.body)) (Set.fromList fn.params))
+        && defined prog (Just fn.name) fn.body
+
+
+defined : Program -> Maybe String -> Expr -> Bool
+defined prog recursive expr =
+    let
+        go =
+            defined prog recursive
+
+        known name =
+            case Dict.get name prog.funcs of
+                Just f ->
+                    f.isTotal || recursive == Just name
+
+                Nothing ->
+                    False
+    in
+    case expr of
+        EInt n ->
+            isSafeInt n
+
+        EVar name ->
+            variable name
+
+        EGlobal name ->
+            known name
+
+        ELam _ body ->
+            go body
+
+        ECtor "::" [ _, _ ] ->
+            let
+                ( items, tail ) =
+                    listSpine expr
+            in
+            List.all go items && go tail
+
+        ECtor _ args ->
+            List.all go args
+
+        ERecord fields ->
+            fieldNamesUnique fields && List.all (Tuple.second >> go) fields
+
+        EAccess rec _ ->
+            go rec
+
+        EUpdate rec fields ->
+            fieldNamesUnique fields && go rec && List.all (Tuple.second >> go) fields
+
+        ELet _ _ rhs body ->
+            go rhs && go body
+
+        EIf c t f ->
+            go c && go t && go f
+
+        ECase scrut arms ->
+            go scrut && List.all (Tuple.second >> go) arms
+
+        EPrim PModBy [ EInt modulus, value ] ->
+            modulus /= 0 && isSafeInt modulus && go value
+
+        EPrim PModBy _ ->
+            False
+
+        EPrim op args ->
+            List.all go args
+                && (not (List.member op [ PAdd, PSub, PMul, PNeg ] && List.all isIntLiteral args)
+                        || evalPrim op args
+                        /= Nothing
+                   )
+
+        EApp _ _ ->
+            let
+                ( head, args ) =
+                    unrollApp expr
+            in
+            case head of
+                EGlobal name ->
+                    case Dict.get name prog.funcs of
+                        Nothing ->
+                            False
+
+                        Just decl ->
+                            (known name || onDomain name args)
+                                && List.length args
+                                <= List.length decl.params
+                                && List.all go args
+                                && (case ( callbackArity name, args ) of
+                                        ( Just arity, callback :: _ ) ->
+                                            totalCallback prog arity callback
+
+                                        _ ->
+                                            True
+                                   )
+
+                ELam _ _ ->
+                    totalCallback prog (List.length args) head && List.all go args
+
+                _ ->
+                    False
+
+        _ ->
+            True
+
+
+{-| The modulus is supplied before the dividend in every calling
+convention, including a partially applied callback.
+-}
+onDomain : String -> List Expr -> Bool
+onDomain name args =
+    case ( name, args ) of
+        ( "Basics.modBy", (EInt modulus) :: _ ) ->
+            modulus /= 0 && isSafeInt modulus
+
+        _ ->
+            False
+
+
+{-| Count work before expanding an implicit substitution. A cons spine
+is traversed iteratively and does not consume expression nesting depth.
+-}
+withinTermBudget : Expr -> Bool
+withinTermBudget expr =
+    let
+        visit depth remaining e =
+            if remaining <= 0 || depth <= 0 then
+                0
+
+            else
+                let
+                    next =
+                        visit (depth - 1)
+
+                    left =
+                        remaining - 1
+
+                    many nodes =
+                        List.foldl (\node budget -> next budget node) left nodes
+                in
+                case e of
+                    ECtor "::" [ _, _ ] ->
+                        let
+                            ( items, tail ) =
+                                listSpine e
+                        in
+                        next (many items) tail
+
+                    ECtor _ args ->
+                        many args
+
+                    EPrim _ args ->
+                        many args
+
+                    ERecord fields ->
+                        many (List.map Tuple.second fields)
+
+                    EAccess base _ ->
+                        next left base
+
+                    EUpdate base fields ->
+                        many (base :: List.map Tuple.second fields)
+
+                    ELam _ body ->
+                        next left body
+
+                    EApp fn arg ->
+                        next (next left fn) arg
+
+                    ELet _ _ rhs body ->
+                        next (next left rhs) body
+
+                    EIf c a b ->
+                        next (next (next left c) a) b
+
+                    ECase value arms ->
+                        many (value :: List.map Tuple.second arms)
+
+                    _ ->
+                        left
+    in
+    visit 512 65536 expr > 0
+
+
+{-| Symbolic +, - and \* denote exact integers. When a specialization
+makes an operation concrete, require a safe embedding for every
+intermediate value, including when the arguments need reduction.
+-}
+safeArithmetic : Program -> Expr -> Bool
+safeArithmetic prog expr =
+    let
+        safe =
+            safeArithmetic prog
+
+        concrete fuel e =
+            case e of
+                EInt n ->
+                    isSafeInt n
+
+                _ ->
+                    if fuel <= 0 || not (withinTermBudget e) then
+                        False
+
+                    else
+                        case stepRaw prog e of
+                            Just next ->
+                                concrete (fuel - 1) next
+
+                            Nothing ->
+                                False
+    in
+    case expr of
+        EInt n ->
+            isSafeInt n
+
+        EPrim op args ->
+            List.all safe args
+                && (not (List.member op [ PAdd, PSub, PMul, PNeg ])
+                        || (if List.all isIntLiteral args then
+                                evalPrim op args /= Nothing
+
+                            else if Set.isEmpty (Set.filter variable (freeVars expr)) && List.all (isTotalExpr prog) args then
+                                concrete 65536 expr
+
+                            else
+                                True
+                           )
+                   )
+
+        ECtor "::" [ _, _ ] ->
+            let
+                ( items, tail ) =
+                    listSpine expr
+            in
+            List.all safe items && safe tail
+
+        ECtor _ args ->
+            List.all safe args
+
+        ERecord fields ->
+            List.all (Tuple.second >> safe) fields
+
+        EAccess base _ ->
+            safe base
+
+        EUpdate base fields ->
+            safe base && List.all (Tuple.second >> safe) fields
+
+        ELam _ body ->
+            safe body
+
+        EApp fn arg ->
+            safe fn && safe arg
+
+        ELet _ _ value body ->
+            safe value && safe body
+
+        EIf (EBool test) a b ->
+            if test then
+                safe a
+
+            else
+                safe b
+
+        EIf c a b ->
+            safe c && safe a && safe b
+
+        ECase value arms ->
+            safe value && List.all (Tuple.second >> safe) arms
+
+        _ ->
+            True
+
+
+isIntLiteral : Expr -> Bool
+isIntLiteral expr =
     case expr of
         EInt _ ->
             True
 
-        EBool _ ->
-            True
+        _ ->
+            False
 
-        EString _ ->
-            True
 
-        EChar _ ->
-            True
+callbackArity : String -> Maybe Int
+callbackArity fn =
+    let
+        name =
+            if String.startsWith "$" fn then
+                String.dropLeft 1 fn
 
-        EUnit ->
-            True
+            else
+                fn
+    in
+    if List.member name [ "List.map", "Set.filter", "Array.map", "List.filter", "List.all", "List.any", "List.filterMap", "List.concatMap", "Maybe.map", "Maybe.andThen" ] then
+        Just 1
 
-        EVar name ->
-            case Dict.get name prog.funcs of
-                Just f ->
-                    f.isTotal
+    else if List.member name [ "List.foldl", "List.foldr", "List.map2", "List.indexedMap", "List.indexedMapFrom", "Maybe.map2", "Set.foldl" ] then
+        Just 2
 
-                Nothing ->
-                    True
+    else if name == "Maybe.map3" then
+        Just 3
 
+    else
+        Nothing
+
+
+totalCallback : Program -> Int -> Expr -> Bool
+totalCallback prog arity expr =
+    case expr of
         ELam _ body ->
-            isTotalExpr prog body
+            if arity == 1 then
+                isTotalExpr prog body
 
-        ECtor _ args ->
-            List.all (\a -> isTotalExpr prog a) args
+            else
+                totalCallback prog (arity - 1) body
 
-        ERecord fields ->
-            List.all (\( _, v ) -> isTotalExpr prog v) fields
-
-        EAccess rec _ ->
-            isTotalExpr prog rec
-
-        EUpdate rec fields ->
-            isTotalExpr prog rec && List.all (\( _, v ) -> isTotalExpr prog v) fields
-
-        ELet _ rhs body ->
-            isTotalExpr prog rhs && isTotalExpr prog body
-
-        EIf c t f ->
-            isTotalExpr prog c && isTotalExpr prog t && isTotalExpr prog f
-
-        ECase scrut arms ->
-            isTotalExpr prog scrut && List.all (\( _, b ) -> isTotalExpr prog b) arms
-
-        EPrim _ args ->
-            List.all (\a -> isTotalExpr prog a) args
-
-        EApp fn arg ->
-            isTotalExpr prog fn
-                && isTotalExpr prog arg
-                && (let
-                        ( head, args ) =
-                            unrollApp expr
-                    in
-                    case head of
-                        EVar fname ->
-                            case Dict.get fname prog.funcs of
-                                Just f ->
-                                    f.isTotal
-                                        && List.length args
-                                        <= List.length f.params
-                                        && (if
-                                                List.member fname
-                                                    [ "List.map"
-                                                    , "Array.map"
-                                                    , "List.filter"
-                                                    , "List.all"
-                                                    , "List.any"
-                                                    , "List.foldl"
-                                                    , "List.foldr"
-                                                    , "List.filterMap"
-                                                    , "List.concatMap"
-                                                    , "List.map2"
-                                                    , "List.indexedMap"
-                                                    , "Maybe.map"
-                                                    , "Maybe.andThen"
-                                                    , "Maybe.map2"
-                                                    , "Maybe.map3"
-                                                    , "Set.foldl"
-                                                    ]
-                                            then
-                                                case args of
-                                                    (ELam _ _) :: _ ->
-                                                        True
-
-                                                    (EVar fnArg) :: _ ->
-                                                        case Dict.get fnArg prog.funcs of
-                                                            Just ff ->
-                                                                ff.isTotal
-
-                                                            Nothing ->
-                                                                False
-
-                                                    (EApp _ _) :: _ ->
-                                                        True
-
-                                                    [] ->
-                                                        True
-
-                                                    _ ->
-                                                        False
-
-                                            else
-                                                True
-                                           )
-
-                                Nothing ->
-                                    False
+        _ ->
+            case unrollApp expr of
+                ( EGlobal name, supplied ) ->
+                    case Dict.get name prog.funcs of
+                        Just f ->
+                            (f.isTotal || onDomain name supplied)
+                                && List.length supplied
+                                + arity
+                                == List.length f.params
+                                && callbackArity name
+                                == Nothing
+                                && List.all (isTotalExpr prog) supplied
 
                         _ ->
                             False
-                   )
+
+                _ ->
+                    False
 
 
 {-| Collect free variables in an expression.
@@ -998,6 +1523,16 @@ freeVars expr =
     case expr of
         EVar x ->
             Set.singleton x
+
+        EGlobal name ->
+            Set.singleton name
+
+        ECtor "::" [ _, _ ] ->
+            let
+                ( items, tail ) =
+                    listSpine expr
+            in
+            List.foldl (\a acc -> Set.union (freeVars a) acc) (freeVars tail) items
 
         EInt _ ->
             Set.empty
@@ -1032,7 +1567,7 @@ freeVars expr =
         EApp f a ->
             Set.union (freeVars f) (freeVars a)
 
-        ELet x rhs body ->
+        ELet x _ rhs body ->
             Set.union (freeVars rhs) (Set.remove x (freeVars body))
 
         EIf c t f ->
@@ -1059,6 +1594,9 @@ patternVars pat =
         PVar x ->
             Set.singleton x
 
+        PRecord names ->
+            Set.fromList (List.map Tuple.second names)
+
         PInt _ ->
             Set.empty
 
@@ -1084,16 +1622,7 @@ patternVars pat =
 freshName : Set String -> String -> String
 freshName avoid base =
     if Set.member base avoid then
-        Set.foldl
-            (\s acc ->
-                if String.length s >= String.length acc then
-                    s ++ "_"
-
-                else
-                    acc
-            )
-            (base ++ "_")
-            avoid
+        freshName avoid (base ++ "_")
 
     else
         base
@@ -1113,6 +1642,16 @@ substEnv env expr =
     case expr of
         EVar x ->
             Dict.get x env |> Maybe.withDefault expr
+
+        EGlobal _ ->
+            expr
+
+        ECtor "::" [ _, _ ] ->
+            let
+                ( items, tail ) =
+                    listSpine expr
+            in
+            listFrom (List.map (substEnv env) items) (substEnv env tail)
 
         EInt _ ->
             expr
@@ -1173,7 +1712,7 @@ substEnv env expr =
         EApp f a ->
             EApp (substEnv env f) (substEnv env a)
 
-        ELet x rhs body ->
+        ELet x signature rhs body ->
             let
                 rhs2 =
                     substEnv env rhs
@@ -1182,7 +1721,7 @@ substEnv env expr =
                     Dict.remove x env
             in
             if Dict.isEmpty envWithout then
-                ELet x rhs2 body
+                ELet x signature rhs2 body
 
             else
                 let
@@ -1198,10 +1737,10 @@ substEnv env expr =
                         fresh =
                             freshName avoid x
                     in
-                    ELet fresh rhs2 (substEnv (Dict.insert x (EVar fresh) envWithout) body)
+                    ELet fresh signature rhs2 (substEnv (Dict.insert x (EVar fresh) envWithout) body)
 
                 else
-                    ELet x rhs2 (substEnv envWithout body)
+                    ELet x signature rhs2 (substEnv envWithout body)
 
         EIf c t f ->
             EIf (substEnv env c) (substEnv env t) (substEnv env f)
@@ -1278,6 +1817,21 @@ renamePattern old new pat =
         PCtor c pats ->
             PCtor c (List.map (renamePattern old new) pats)
 
+        PRecord fields ->
+            PRecord
+                (List.map
+                    (\( field, name ) ->
+                        ( field
+                        , if name == old then
+                            new
+
+                          else
+                            name
+                        )
+                    )
+                    fields
+                )
+
         PAs inner x ->
             PAs (renamePattern old new inner)
                 (if x == old then
@@ -1303,6 +1857,9 @@ matchPattern pat val =
 
         ( PVar x, _ ) ->
             Just [ ( x, val ) ]
+
+        ( PRecord fields, _ ) ->
+            Just (List.map (\( field, name ) -> ( name, EAccess val field )) fields)
 
         ( PAs inner x, _ ) ->
             matchPattern inner val |> Maybe.map (\bs -> ( x, val ) :: bs)
@@ -1435,14 +1992,55 @@ stepTotal prog expr =
     stepCore False prog expr
 
 
+type Progress a
+    = Advanced (List a)
+    | Blocked
+    | Ready
+
+
+{-| Inspect the strict prefix once. In particular, a blocked element is
+not evidence that evaluation has finished.
+-}
+advance : (a -> Expr) -> (a -> Expr -> a) -> (Expr -> Maybe Expr) -> (Expr -> Bool) -> List a -> Progress a
+advance get put reduce ready items =
+    let
+        walk rev rest =
+            case rest of
+                [] ->
+                    Ready
+
+                item :: tail ->
+                    case reduce (get item) of
+                        Just next ->
+                            Advanced (List.reverse rev ++ (put item next :: tail))
+
+                        Nothing ->
+                            if ready (get item) then
+                                walk (item :: rev) tail
+
+                            else
+                                Blocked
+    in
+    walk [] items
+
+
 stepCore : Bool -> Program -> Expr -> Maybe Expr
 stepCore allowNonTotal prog expr =
     let
         canPass e =
             isValue prog e || (not allowNonTotal && isTotalExpr prog e)
+
+        advanceArgs =
+            advance identity (\_ v -> v) (stepCore allowNonTotal prog) canPass
+
+        advanceFields =
+            advance Tuple.second (\( k, _ ) v -> ( k, v )) (stepCore allowNonTotal prog) canPass
     in
     case expr of
-        EVar name ->
+        EVar _ ->
+            Nothing
+
+        EGlobal name ->
             case Dict.get name prog.funcs of
                 Just f ->
                     if List.isEmpty f.params && (allowNonTotal || f.isTotal) then
@@ -1472,69 +2070,51 @@ stepCore allowNonTotal prog expr =
         ELam _ _ ->
             Nothing
 
+        ECtor "::" [ _, _ ] ->
+            let
+                ( items, tail ) =
+                    listSpine expr
+            in
+            case advanceArgs items of
+                Advanced next ->
+                    Just (listFrom next tail)
+
+                Ready ->
+                    stepCore allowNonTotal prog tail |> Maybe.map (listFrom items)
+
+                Blocked ->
+                    Nothing
+
         ECtor c args ->
-            Tuple.first
-                (List.foldl
-                    (\x ( done, prefixRev ) ->
-                        case done of
-                            Just acc ->
-                                ( Just (acc ++ [ x ]), prefixRev )
+            case advanceArgs args of
+                Advanced next ->
+                    Just (ECtor c next)
 
-                            Nothing ->
-                                case prefixRev of
-                                    Just prev ->
-                                        case stepCore allowNonTotal prog x of
-                                            Just x2 ->
-                                                ( Just (List.reverse prev ++ [ x2 ]), Nothing )
-
-                                            Nothing ->
-                                                if canPass x then
-                                                    ( Nothing, Just (x :: prev) )
-
-                                                else
-                                                    ( Nothing, Nothing )
-
-                                    Nothing ->
-                                        ( Nothing, Nothing )
-                    )
-                    ( Nothing, Just [] )
-                    args
-                )
-                |> Maybe.map (ECtor c)
+                _ ->
+                    Nothing
 
         ERecord fields ->
-            Tuple.first
-                (List.foldl
-                    (\kv accPair ->
-                        case kv of
-                            ( k, v ) ->
-                                case accPair of
-                                    ( done, prefixRev ) ->
-                                        case done of
-                                            Just acc ->
-                                                ( Just (acc ++ [ ( k, v ) ]), prefixRev )
+            case advanceFields fields of
+                Advanced next ->
+                    Just (ERecord next)
 
-                                            Nothing ->
-                                                case prefixRev of
-                                                    Just prev ->
-                                                        case stepCore allowNonTotal prog v of
-                                                            Just v2 ->
-                                                                ( Just (List.reverse prev ++ [ ( k, v2 ) ]), Nothing )
+                Ready ->
+                    if allowNonTotal then
+                        Nothing
 
-                                                            Nothing ->
-                                                                if canPass v then
-                                                                    ( Nothing, Just (( k, v ) :: prev) )
+                    else
+                        let
+                            sorted =
+                                List.sortBy Tuple.first fields
+                        in
+                        if sorted == fields then
+                            Nothing
 
-                                                                else
-                                                                    ( Nothing, Nothing )
+                        else
+                            Just (ERecord sorted)
 
-                                                    Nothing ->
-                                                        ( Nothing, Nothing )
-                    )
-                    ( Nothing, Just [] )
-                    fields
-                )
-                |> Maybe.map ERecord
+                Blocked ->
+                    Nothing
 
         EAccess rec field ->
             case stepCore allowNonTotal prog rec of
@@ -1563,43 +2143,11 @@ stepCore allowNonTotal prog expr =
                         Nothing
 
                     else
-                        case
-                            Tuple.first
-                                (List.foldl
-                                    (\kv accPair ->
-                                        case kv of
-                                            ( k, v ) ->
-                                                case accPair of
-                                                    ( done, prefixRev ) ->
-                                                        case done of
-                                                            Just acc ->
-                                                                ( Just (acc ++ [ ( k, v ) ]), prefixRev )
+                        case advanceFields fields of
+                            Advanced next ->
+                                Just (EUpdate rec next)
 
-                                                            Nothing ->
-                                                                case prefixRev of
-                                                                    Just prev ->
-                                                                        case stepCore allowNonTotal prog v of
-                                                                            Just v2 ->
-                                                                                ( Just (List.reverse prev ++ [ ( k, v2 ) ]), Nothing )
-
-                                                                            Nothing ->
-                                                                                if canPass v then
-                                                                                    ( Nothing, Just (( k, v ) :: prev) )
-
-                                                                                else
-                                                                                    ( Nothing, Nothing )
-
-                                                                    Nothing ->
-                                                                        ( Nothing, Nothing )
-                                    )
-                                    ( Nothing, Just [] )
-                                    fields
-                                )
-                        of
-                            Just fields2 ->
-                                Just (EUpdate rec fields2)
-
-                            Nothing ->
+                            Ready ->
                                 case rec of
                                     ERecord orig ->
                                         Just (ERecord (applyRecordUpdates orig fields))
@@ -1607,10 +2155,13 @@ stepCore allowNonTotal prog expr =
                                     _ ->
                                         Nothing
 
-        ELet x rhs body ->
+                            Blocked ->
+                                Nothing
+
+        ELet x signature rhs body ->
             case stepCore allowNonTotal prog rhs of
                 Just r ->
-                    Just (ELet x r body)
+                    Just (ELet x signature r body)
 
                 Nothing ->
                     if canPass rhs then
@@ -1667,40 +2218,15 @@ stepCore allowNonTotal prog expr =
                             stepCore allowNonTotal prog a |> Maybe.map (\a2 -> EPrim POr [ a2, b ])
 
                 _ ->
-                    case
-                        Tuple.first
-                            (List.foldl
-                                (\x ( done, prefixRev ) ->
-                                    case done of
-                                        Just acc ->
-                                            ( Just (acc ++ [ x ]), prefixRev )
+                    case advanceArgs args of
+                        Advanced next ->
+                            Just (EPrim op next)
 
-                                        Nothing ->
-                                            case prefixRev of
-                                                Just prev ->
-                                                    case stepCore allowNonTotal prog x of
-                                                        Just x2 ->
-                                                            ( Just (List.reverse prev ++ [ x2 ]), Nothing )
-
-                                                        Nothing ->
-                                                            if canPass x then
-                                                                ( Nothing, Just (x :: prev) )
-
-                                                            else
-                                                                ( Nothing, Nothing )
-
-                                                Nothing ->
-                                                    ( Nothing, Nothing )
-                                )
-                                ( Nothing, Just [] )
-                                args
-                            )
-                    of
-                        Just args2 ->
-                            Just (EPrim op args2)
-
-                        Nothing ->
+                        Ready ->
                             evalPrim op args
+
+                        Blocked ->
+                            Nothing
 
         EApp fn arg ->
             case stepCore allowNonTotal prog fn of
@@ -1731,14 +2257,14 @@ stepCore allowNonTotal prog expr =
                                                     unrollApp expr
                                             in
                                             case head of
-                                                EVar fname ->
+                                                EGlobal fname ->
                                                     case Dict.get fname prog.funcs of
                                                         Just f ->
                                                             let
                                                                 arity =
                                                                     List.length f.params
                                                             in
-                                                            if arity > 0 && List.length allArgs == arity && (allowNonTotal || f.isTotal) && List.all canPass allArgs then
+                                                            if arity > 0 && List.length allArgs == arity && (allowNonTotal || f.isTotal || onDomain fname allArgs) && List.all canPass allArgs then
                                                                 let
                                                                     unfolded =
                                                                         applyBindings (List.map2 Tuple.pair f.params allArgs) f.body
@@ -1749,10 +2275,7 @@ stepCore allowNonTotal prog expr =
                                                                     immediatelyStuckCase =
                                                                         case unfolded of
                                                                             ECase scrut arms ->
-                                                                                matchArms scrut arms == Nothing && canPass scrut
-
-                                                                            ELet _ _ (ECase scrut arms) ->
-                                                                                matchArms scrut arms == Nothing && canPass scrut
+                                                                                matchArms scrut arms == Nothing && isValue prog scrut
 
                                                                             _ ->
                                                                                 False
@@ -1787,11 +2310,6 @@ unrollApp expr =
     go expr []
 
 
-rebuildApp : Expr -> List Expr -> Expr
-rebuildApp head args =
-    List.foldl (\a f -> EApp f a) head args
-
-
 substMany : List ( String, Expr ) -> Expr -> Expr
 substMany =
     applyBindings
@@ -1799,56 +2317,7 @@ substMany =
 
 applyBindings : List ( String, Expr ) -> Expr -> Expr
 applyBindings bindings body =
-    -- Simultaneous capture-avoiding substitution via fresh intermediates
-    let
-        avoid =
-            List.foldl (\( _, v ) acc -> Set.union (freeVars v) acc) (freeVars body) bindings
-                |> Set.union (Set.fromList (List.map Tuple.first bindings))
-
-        ( temps, renamedBody, _ ) =
-            List.foldl
-                (\( k, v ) ( tAcc, bAcc, av ) ->
-                    let
-                        tmp =
-                            freshName av ("$arg_" ++ k)
-                    in
-                    ( ( tmp, v ) :: tAcc
-                    , subst k (EVar tmp) bAcc
-                    , Set.insert tmp av
-                    )
-                )
-                ( [], body, avoid )
-                bindings
-    in
-    List.foldl (\( tmp, v ) acc -> subst tmp v acc) renamedBody temps
-
-
-stepFirstList : (Expr -> Maybe Expr) -> Program -> List Expr -> Maybe (List Expr)
-stepFirstList step prog items =
-    case items of
-        [] ->
-            Nothing
-
-        x :: xs ->
-            if isValue prog x then
-                stepFirstList step prog xs |> Maybe.map (\xs2 -> x :: xs2)
-
-            else
-                step x |> Maybe.map (\x2 -> x2 :: xs)
-
-
-stepFirstField : (Expr -> Maybe Expr) -> Program -> List ( String, Expr ) -> Maybe (List ( String, Expr ))
-stepFirstField step prog fields =
-    case fields of
-        [] ->
-            Nothing
-
-        ( k, v ) :: rest ->
-            if isValue prog v then
-                stepFirstField step prog rest |> Maybe.map (\r2 -> ( k, v ) :: r2)
-
-            else
-                step v |> Maybe.map (\v2 -> ( k, v2 ) :: rest)
+    substEnv (Dict.fromList bindings) body
 
 
 lookupField : String -> List ( String, Expr ) -> Maybe Expr
@@ -1899,41 +2368,6 @@ matchArms scrut arms =
                         Nothing
 
 
-stepPrim : (Expr -> Maybe Expr) -> Program -> PrimOp -> List Expr -> Maybe Expr
-stepPrim step prog op args =
-    -- Short-circuiting operators evaluate left operand first and check before RHS!
-    case ( op, args ) of
-        ( PAnd, [ a, b ] ) ->
-            case a of
-                EBool False ->
-                    Just (EBool False)
-
-                EBool True ->
-                    Just b
-
-                _ ->
-                    step a |> Maybe.map (\a2 -> EPrim PAnd [ a2, b ])
-
-        ( POr, [ a, b ] ) ->
-            case a of
-                EBool True ->
-                    Just (EBool True)
-
-                EBool False ->
-                    Just b
-
-                _ ->
-                    step a |> Maybe.map (\a2 -> EPrim POr [ a2, b ])
-
-        _ ->
-            case stepFirstList step prog args of
-                Just args2 ->
-                    Just (EPrim op args2)
-
-                Nothing ->
-                    evalPrim op args
-
-
 evalPrim : PrimOp -> List Expr -> Maybe Expr
 evalPrim op args =
     case ( op, args ) of
@@ -1960,14 +2394,7 @@ evalPrim op args =
 
         ( PIntDiv, [ EInt a, EInt b ] ) ->
             if isSafeInt a && isSafeInt b then
-                if b == 0 then
-                    Just (EInt 0)
-
-                else if a >= -2147483648 && a <= 2147483647 && b >= -2147483648 && b <= 2147483647 then
-                    Just (EInt (a // b))
-
-                else
-                    Nothing
+                Just (EInt (a // b))
 
             else
                 Nothing
@@ -1992,17 +2419,17 @@ evalPrim op args =
         ( PNeq, [ a, b ] ) ->
             evalStructEq a b |> Maybe.map (not >> EBool)
 
-        ( PLt, [ EInt a, EInt b ] ) ->
-            Just (EBool (a < b))
+        ( PLt, [ a, b ] ) ->
+            compareGround a b |> Maybe.map (\order -> EBool (order == LT))
 
-        ( PLe, [ EInt a, EInt b ] ) ->
-            Just (EBool (a <= b))
+        ( PLe, [ a, b ] ) ->
+            compareGround a b |> Maybe.map (\order -> EBool (order /= GT))
 
-        ( PGt, [ EInt a, EInt b ] ) ->
-            Just (EBool (a > b))
+        ( PGt, [ a, b ] ) ->
+            compareGround a b |> Maybe.map (\order -> EBool (order == GT))
 
-        ( PGe, [ EInt a, EInt b ] ) ->
-            Just (EBool (a >= b))
+        ( PGe, [ a, b ] ) ->
+            compareGround a b |> Maybe.map (\order -> EBool (order /= LT))
 
         ( PNot, [ EBool b ] ) ->
             Just (EBool (not b))
@@ -2023,8 +2450,66 @@ evalPrim op args =
             Nothing
 
 
-{-| Structural equality on ground values (returns Nothing if any free variable
-or function blocks decidability).
+compareGround : Expr -> Expr -> Maybe Order
+compareGround a b =
+    case ( a, b ) of
+        ( EInt x, EInt y ) ->
+            Just (compare x y)
+
+        ( EChar x, EChar y ) ->
+            Just (compare x y)
+
+        ( EString x, EString y ) ->
+            Just (compare x y)
+
+        ( ECtor "[]" [], ECtor "[]" [] ) ->
+            Just EQ
+
+        ( ECtor "[]" [], ECtor "::" _ ) ->
+            Just LT
+
+        ( ECtor "::" _, ECtor "[]" [] ) ->
+            Just GT
+
+        ( ECtor "::" [ x, xs ], ECtor "::" [ y, ys ] ) ->
+            case compareGround x y of
+                Just EQ ->
+                    compareGround xs ys
+
+                order ->
+                    order
+
+        ( ECtor c xs, ECtor d ys ) ->
+            if c == d && List.member c [ "Pair", "Triple" ] then
+                compareItems xs ys
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
+
+
+compareItems : List Expr -> List Expr -> Maybe Order
+compareItems xs ys =
+    case ( xs, ys ) of
+        ( [], [] ) ->
+            Just EQ
+
+        ( x :: xt, y :: yt ) ->
+            case compareGround x y of
+                Just EQ ->
+                    compareItems xt yt
+
+                order ->
+                    order
+
+        _ ->
+            Nothing
+
+
+{-| Stop at the first undecidable comparison. A later difference must
+never turn an earlier function comparison into a successful reduction.
 -}
 evalStructEq : Expr -> Expr -> Maybe Bool
 evalStructEq a b =
@@ -2044,60 +2529,52 @@ evalStructEq a b =
         ( EUnit, EUnit ) ->
             Just True
 
-        ( ECtor c1 xs, ECtor c2 ys ) ->
-            if c1 /= c2 || List.length xs /= List.length ys then
-                Just False
+        ( ECtor "::" [ x, xs ], ECtor "::" [ y, ys ] ) ->
+            case evalStructEq x y of
+                Just True ->
+                    evalStructEq xs ys
+
+                result ->
+                    result
+
+        ( ECtor c xs, ECtor d ys ) ->
+            if c == d then
+                equalItems xs ys
 
             else
-                List.map2 (\x y -> evalStructEq x y) xs ys
-                    |> List.foldr
-                        (\item acc ->
-                            case ( item, acc ) of
-                                ( Just False, _ ) ->
-                                    Just False
-
-                                ( Just True, Just True ) ->
-                                    Just True
-
-                                ( _, Just False ) ->
-                                    Just False
-
-                                _ ->
-                                    Nothing
-                        )
-                        (Just True)
-
-        ( ERecord fs1, ERecord fs2 ) ->
-            if List.length fs1 /= List.length fs2 then
                 Just False
 
+        ( ERecord xs, ERecord ys ) ->
+            let
+                left =
+                    List.sortBy Tuple.first xs
+
+                right =
+                    List.sortBy Tuple.first ys
+            in
+            if fieldNamesUnique xs && fieldNamesUnique ys && List.map Tuple.first left == List.map Tuple.first right then
+                equalItems (List.map Tuple.second left) (List.map Tuple.second right)
+
             else
-                List.map
-                    (\( k, v1 ) ->
-                        case lookupField k fs2 of
-                            Nothing ->
-                                Just False
+                Nothing
 
-                            Just v2 ->
-                                evalStructEq v1 v2
-                    )
-                    fs1
-                    |> List.foldr
-                        (\item acc ->
-                            case ( item, acc ) of
-                                ( Just False, _ ) ->
-                                    Just False
+        _ ->
+            Nothing
 
-                                ( Just True, Just True ) ->
-                                    Just True
 
-                                ( _, Just False ) ->
-                                    Just False
+equalItems : List Expr -> List Expr -> Maybe Bool
+equalItems xs ys =
+    case ( xs, ys ) of
+        ( [], [] ) ->
+            Just True
 
-                                _ ->
-                                    Nothing
-                        )
-                        (Just True)
+        ( x :: xt, y :: yt ) ->
+            case evalStructEq x y of
+                Just True ->
+                    equalItems xt yt
+
+                result ->
+                    result
 
         _ ->
             Nothing
@@ -2113,38 +2590,42 @@ with a recursive field.
 hasMutualCycle : Program -> FuncDecl -> Bool
 hasMutualCycle prog func =
     let
-        otherCallees =
-            Set.remove func.name (directCallees prog func.body)
+        visit pending visited =
+            case pending of
+                [] ->
+                    False
+
+                name :: rest ->
+                    if name == func.name then
+                        True
+
+                    else if Set.member name visited then
+                        visit rest visited
+
+                    else
+                        case Dict.get name prog.funcs of
+                            Nothing ->
+                                visit rest (Set.insert name visited)
+
+                            Just decl ->
+                                visit (Set.toList (directCallees prog decl.body) ++ rest) (Set.insert name visited)
     in
-    Set.foldl
-        (\callee acc -> acc || canReach prog callee func.name Set.empty)
-        False
-        otherCallees
+    visit (Set.toList (Set.remove func.name (directCallees prog func.body))) Set.empty
 
 
 isStructurallyTerminating : Program -> FuncDecl -> Bool
 isStructurallyTerminating prog func =
-    if hasMutualCycle prog func then
-        False
+    dependenciesTotal prog func && not (hasMutualCycle prog func) && recursionDescends prog func
+
+
+recursionDescends : Program -> FuncDecl -> Bool
+recursionDescends prog func =
+    if not (Set.member func.name (freeVars func.body)) then
+        True
 
     else
-        let
-            calls =
-                collectSelfCalls func.name Set.empty func.body
-        in
-        if List.isEmpty calls then
-            True
-
-        else
-            let
-                indexedParams =
-                    List.indexedMap Tuple.pair func.params
-            in
-            List.any
-                (\( idx, pName ) ->
-                    allCallsDescendOn prog func.name idx pName Set.empty func.body
-                )
-                indexedParams
+        List.indexedMap Tuple.pair func.params
+            |> List.any (\( idx, param ) -> allCallsDescendOn prog func.name idx param Set.empty func.body)
 
 
 {-| Admit a function declaration into `prog`, setting `isTotal = True` ONLY if
@@ -2165,102 +2646,6 @@ admitStructural decl prog =
 directCallees : Program -> Expr -> Set String
 directCallees prog expr =
     Set.filter (\v -> Dict.member v prog.funcs) (freeVars expr)
-
-
-canReach : Program -> String -> String -> Set String -> Bool
-canReach prog cur target visited =
-    if cur == target then
-        True
-
-    else if Set.member cur visited then
-        False
-
-    else
-        case Dict.get cur prog.funcs of
-            Nothing ->
-                False
-
-            Just f ->
-                let
-                    nextVisited =
-                        Set.insert cur visited
-
-                    nexts =
-                        directCallees prog f.body
-                in
-                Set.foldl
-                    (\n acc -> acc || canReach prog n target nextVisited)
-                    False
-                    nexts
-
-
-collectSelfCalls : String -> Set String -> Expr -> List (List Expr)
-collectSelfCalls target shadowed expr =
-    case expr of
-        EVar name ->
-            if name == target && not (Set.member name shadowed) then
-                [ [] ]
-
-            else
-                []
-
-        ECtor _ args ->
-            List.concatMap (collectSelfCalls target shadowed) args
-
-        ERecord fields ->
-            List.concatMap (\( _, v ) -> collectSelfCalls target shadowed v) fields
-
-        EAccess r _ ->
-            collectSelfCalls target shadowed r
-
-        EUpdate r fields ->
-            collectSelfCalls target shadowed r
-                ++ List.concatMap (\( _, v ) -> collectSelfCalls target shadowed v) fields
-
-        ELam x body ->
-            collectSelfCalls target (Set.insert x shadowed) body
-
-        EApp _ _ ->
-            let
-                ( head, args ) =
-                    unrollApp expr
-
-                inArgs =
-                    List.concatMap (collectSelfCalls target shadowed) args
-            in
-            case head of
-                EVar name ->
-                    if name == target && not (Set.member name shadowed) then
-                        args :: inArgs
-
-                    else
-                        inArgs
-
-                _ ->
-                    collectSelfCalls target shadowed head ++ inArgs
-
-        ELet x rhs body ->
-            collectSelfCalls target shadowed rhs
-                ++ collectSelfCalls target (Set.insert x shadowed) body
-
-        EIf c t f ->
-            collectSelfCalls target shadowed c
-                ++ collectSelfCalls target shadowed t
-                ++ collectSelfCalls target shadowed f
-
-        ECase scrut arms ->
-            collectSelfCalls target shadowed scrut
-                ++ List.concatMap
-                    (\( pat, body ) ->
-                        collectSelfCalls target (Set.union shadowed (patternVars pat)) body
-                    )
-                    arms
-
-        EPrim _ args ->
-            List.concatMap (collectSelfCalls target shadowed) args
-
-        _ ->
-            []
 
 
 allCallsDescendOn : Program -> String -> Int -> String -> Set String -> Expr -> Bool
@@ -2285,7 +2670,7 @@ allCallsDescendOn prog target paramIdx paramName smaller expr =
                     fnOk =
                         case fnArg of
                             ELam elemVar body ->
-                                allCallsDescendOn prog target paramIdx paramName (Set.insert elemVar smaller) body
+                                elemVar /= paramName && allCallsDescendOn prog target paramIdx paramName (Set.insert elemVar smaller) body
 
                             _ ->
                                 -- Partially applied self-call like `List.all (isValue prog) args`
@@ -2294,7 +2679,7 @@ allCallsDescendOn prog target paramIdx paramName smaller expr =
                                         unrollApp fnArg
                                 in
                                 case fHead of
-                                    EVar name ->
+                                    EGlobal name ->
                                         if name == target && List.length fArgs == paramIdx then
                                             List.all check fArgs
 
@@ -2310,9 +2695,16 @@ allCallsDescendOn prog target paramIdx paramName smaller expr =
                 check fnArg && check collArg && List.all check extraArgs
     in
     case expr of
-        EVar name ->
+        EGlobal name ->
             -- Bare unapplied self-reference cannot be checked for descent
             name /= target
+
+        ECtor "::" [ _, _ ] ->
+            let
+                ( items, tail ) =
+                    listSpine expr
+            in
+            List.all check items && check tail
 
         ECtor _ args ->
             List.all check args
@@ -2331,7 +2723,7 @@ allCallsDescendOn prog target paramIdx paramName smaller expr =
                 True
 
             else
-                allCallsDescendOn prog target paramIdx paramName (Set.remove x smaller) body
+                x /= paramName && allCallsDescendOn prog target paramIdx paramName (Set.remove x smaller) body
 
         EApp _ _ ->
             let
@@ -2339,7 +2731,7 @@ allCallsDescendOn prog target paramIdx paramName smaller expr =
                     unrollApp expr
             in
             case head of
-                EVar name ->
+                EGlobal name ->
                     if name == target then
                         let
                             argOk =
@@ -2382,13 +2774,13 @@ allCallsDescendOn prog target paramIdx paramName smaller expr =
                 _ ->
                     check head && List.all check args
 
-        ELet x rhs body ->
+        ELet x _ rhs body ->
             check rhs
                 && (if x == target then
                         True
 
                     else
-                        allCallsDescendOn prog target paramIdx paramName (Set.remove x smaller) body
+                        x /= paramName && allCallsDescendOn prog target paramIdx paramName (Set.remove x smaller) body
                    )
 
         EIf c t f ->
@@ -2412,7 +2804,7 @@ allCallsDescendOn prog target paramIdx paramName smaller expr =
                             True
 
                         else
-                            allCallsDescendOn prog target paramIdx paramName newSmaller body
+                            not (Set.member paramName bound) && allCallsDescendOn prog target paramIdx paramName newSmaller body
                     )
                     arms
 
@@ -2457,37 +2849,16 @@ extractSmallerFromCase prog paramName smaller scrut pat =
 strictSubtermVars : Program -> Pattern -> Set String
 strictSubtermVars prog pat =
     case pat of
-        PCtor ctorName subPats ->
-            case findCtor prog ctorName of
-                Just ctorDecl ->
-                    List.indexedMap Tuple.pair subPats
-                        |> List.foldl
-                            (\( i, p ) acc ->
-                                if List.member i ctorDecl.recFields then
-                                    Set.union acc (patternVars p)
-
-                                else
-                                    acc
-                            )
-                            Set.empty
-
-                Nothing ->
-                    -- Unknown constructor: conservatively allow no descent
-                    Set.empty
+        PCtor _ subPats ->
+            -- A structural size proof may descend through any proper child.
+            -- This does not grant a logical IH on a container of children.
+            List.foldl (patternVars >> Set.union) Set.empty subPats
 
         PAs inner _ ->
             strictSubtermVars prog inner
 
         _ ->
             Set.empty
-
-
-findCtor : Program -> String -> Maybe CtorDecl
-findCtor prog ctorName =
-    Dict.values prog.types
-        |> List.concatMap .ctors
-        |> List.filter (\c -> c.name == ctorName)
-        |> List.head
 
 
 listAt : Int -> List a -> Maybe a
@@ -2516,6 +2887,9 @@ exprToString expr =
         EVar x ->
             x
 
+        EGlobal name ->
+            name
+
         EInt n ->
             String.fromInt n
 
@@ -2537,8 +2911,12 @@ exprToString expr =
         ECtor "[]" [] ->
             "[]"
 
-        ECtor "::" [ h, t ] ->
-            "(" ++ exprToString h ++ " :: " ++ exprToString t ++ ")"
+        ECtor "::" [ _, _ ] ->
+            let
+                ( items, tail ) =
+                    listSpine expr
+            in
+            "(" ++ String.join " :: " (List.map exprToString items ++ [ exprToString tail ]) ++ ")"
 
         ECtor "Pair" [ a, b ] ->
             "( " ++ exprToString a ++ ", " ++ exprToString b ++ " )"
@@ -2564,7 +2942,7 @@ exprToString expr =
         EApp f a ->
             "(" ++ exprToString f ++ " " ++ exprToString a ++ ")"
 
-        ELet x rhs body ->
+        ELet x _ rhs body ->
             "(let " ++ x ++ " = " ++ exprToString rhs ++ " in " ++ exprToString body ++ ")"
 
         EIf c t f ->
@@ -2633,3 +3011,252 @@ primToString op args =
 
         _ ->
             "<prim>"
+
+
+{-| Prefix lengths make keys injective even for identifiers and strings
+containing delimiters. A separate alpha mode encodes bound occurrences by
+lexical depth. Free names and program constants use disjoint tags.
+-}
+packKey : String -> List String -> String
+packKey tag parts =
+    tag ++ String.concat (List.map (\s -> String.fromInt (String.length s) ++ ":" ++ s) parts)
+
+
+sortKey : Sort -> String
+sortKey sort =
+    let
+        pack s =
+            String.fromInt (String.length s) ++ ":" ++ s
+    in
+    case sort of
+        Generic name ->
+            "g" ++ pack name
+
+        Restricted req name ->
+            "r" ++ pack (requirementName req) ++ pack name
+
+        Rigid req name ->
+            "s" ++ pack (Maybe.map requirementName req |> Maybe.withDefault "") ++ pack name
+
+        Named name args ->
+            "n" ++ pack name ++ String.concat (List.map (sortKey >> pack) args)
+
+        Fields row fields ->
+            (Maybe.map (\x -> "o" ++ pack x) row |> Maybe.withDefault "c")
+                ++ String.concat (List.map (\( k, t ) -> pack k ++ pack (sortKey t)) fields)
+
+
+structuralKey : Expr -> String
+structuralKey =
+    exprKey False Dict.empty 0
+
+
+equivalent : Expr -> Expr -> Bool
+equivalent left right =
+    left == right || exprKey True Dict.empty 0 left == exprKey True Dict.empty 0 right
+
+
+exprKey : Bool -> Dict String Int -> Int -> Expr -> String
+exprKey alpha scope depth expr =
+    let
+        go =
+            exprKey alpha scope depth
+
+        binder x =
+            if alpha then
+                ""
+
+            else
+                x
+
+        under names body =
+            let
+                inner =
+                    List.indexedMap (\i n -> ( n, depth + i )) names |> Dict.fromList
+            in
+            exprKey alpha (Dict.union inner scope) (depth + List.length names) body
+
+        fields =
+            List.map (\( k, v ) -> packKey "k" [ k, go v ])
+
+        arm ( pattern, body ) =
+            let
+                ( shape, names ) =
+                    patternKey alpha pattern
+            in
+            packKey "m" [ shape, under names body ]
+    in
+    case expr of
+        EVar x ->
+            case ( alpha, Dict.get x scope ) of
+                ( True, Just i ) ->
+                    packKey "d" [ String.fromInt i ]
+
+                _ ->
+                    packKey "v" [ x ]
+
+        EGlobal name ->
+            packKey "g" [ name ]
+
+        EInt n ->
+            packKey "i" [ String.fromInt n ]
+
+        EBool True ->
+            "t"
+
+        EBool False ->
+            "f"
+
+        EString s ->
+            packKey "s" [ s ]
+
+        EChar c ->
+            packKey "c" [ String.fromChar c ]
+
+        EUnit ->
+            "u"
+
+        ECtor "::" [ _, _ ] ->
+            let
+                ( items, tail ) =
+                    listSpine expr
+            in
+            packKey "l" (go tail :: List.map go items)
+
+        ECtor c args ->
+            packKey "C" (c :: List.map go args)
+
+        ERecord fs ->
+            packKey "R" (fields fs)
+
+        EAccess r f ->
+            packKey "a" [ go r, f ]
+
+        EUpdate r fs ->
+            packKey "U" (go r :: fields fs)
+
+        ELam x b ->
+            packKey "L" [ binder x, under [ x ] b ]
+
+        EApp f a ->
+            packKey "A" [ go f, go a ]
+
+        ELet x signature rhs b ->
+            packKey "B" [ binder x, Maybe.map sortKey signature |> Maybe.withDefault "", go rhs, under [ x ] b ]
+
+        EIf c t f ->
+            packKey "I" [ go c, go t, go f ]
+
+        ECase scrut arms ->
+            packKey "M" (go scrut :: List.map arm arms)
+
+        EPrim op args ->
+            packKey "P" (primName op :: List.map go args)
+
+
+patternKey : Bool -> Pattern -> ( String, List String )
+patternKey alpha pat =
+    let
+        binder name =
+            if alpha then
+                ""
+
+            else
+                name
+    in
+    case pat of
+        PWild ->
+            ( "_", [] )
+
+        PVar v ->
+            ( packKey "v" [ binder v ], [ v ] )
+
+        PInt i ->
+            ( packKey "i" [ String.fromInt i ], [] )
+
+        PUnit ->
+            ( "u", [] )
+
+        PBool True ->
+            ( "t", [] )
+
+        PBool False ->
+            ( "f", [] )
+
+        PChar c ->
+            ( packKey "c" [ String.fromChar c ], [] )
+
+        PString s ->
+            ( packKey "s" [ s ], [] )
+
+        PAs p x ->
+            let
+                ( shape, names ) =
+                    patternKey alpha p
+            in
+            ( packKey "a" [ shape, binder x ], x :: names )
+
+        PRecord fields ->
+            ( packKey "r" (List.map (\( f, v ) -> packKey "k" [ f, binder v ]) fields), List.map Tuple.second fields )
+
+        PCtor c ps ->
+            let
+                parts =
+                    List.map (patternKey alpha) ps
+            in
+            ( packKey "C" (c :: List.map Tuple.first parts), List.concatMap Tuple.second parts )
+
+
+primName : PrimOp -> String
+primName op =
+    case op of
+        PAdd ->
+            "PAdd"
+
+        PSub ->
+            "PSub"
+
+        PMul ->
+            "PMul"
+
+        PIntDiv ->
+            "PIntDiv"
+
+        PModBy ->
+            "PModBy"
+
+        PNeg ->
+            "PNeg"
+
+        PEq ->
+            "PEq"
+
+        PNeq ->
+            "PNeq"
+
+        PLt ->
+            "PLt"
+
+        PLe ->
+            "PLe"
+
+        PGt ->
+            "PGt"
+
+        PGe ->
+            "PGe"
+
+        PAnd ->
+            "PAnd"
+
+        POr ->
+            "POr"
+
+        PNot ->
+            "PNot"
+
+        PAppend ->
+            "PAppend"
+
+        PStrLen ->
+            "PStrLen"
