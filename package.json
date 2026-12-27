@@ -1,0 +1,17 @@
+{
+  "name": "elm-prove",
+  "version": "0.1.0",
+  "description": "Zero-syntax theorem prover for Elm with an LCF self-verified certificate checker",
+  "bin": {
+    "elm-prove": "./bin/elm-prove.js"
+  },
+  "scripts": {
+    "build": "elm make src/Prover/Main.elm --optimize --output=dist/elm-prove.js",
+    "build:dev": "elm make src/Prover/Main.elm --output=dist/elm-prove.js",
+    "self-check": "node bin/elm-prove.js self-check",
+    "test:elm": "node tests/run-elm-tests.js",
+    "test:cli": "node --test tests/cli.test.js",
+    "test": "npm run build && npm run test:elm && npm run test:cli && npm run self-check"
+  },
+  "license": "BSD-3-Clause"
+}
