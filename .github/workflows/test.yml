@@ -1,0 +1,24 @@
+name: Verify Elm proofs
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install --global elm@0.19.2-0
+      - name: Install the Eco test compiler
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o eco.tar.gz https://github.com/eco-lang/eco-compiler/releases/download/v0.2.0/eco-0.2.0-x86_64-linux-musl.tar.gz
+          echo 'f30eb2d1093831948dcf2126f6193cfeeacef04fce2c465880bd17b556f10711  eco.tar.gz' | sha256sum --check
+          mkdir eco
+          tar -xzf eco.tar.gz -C eco
+      - run: npm run test:release -- "$RUNNER_TEMP/eco/bin/eco"

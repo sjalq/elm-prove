@@ -4,6 +4,7 @@ module Prover.Check exposing
     , Fact
     , Trace
     , accept
+    , boundedStep
     , checkNode
     , computeExpansion
     , describeNode
@@ -38,7 +39,7 @@ whole-certificate validation use the same expansion into primitive rules.
 
 import Array exposing (Array)
 import Prover.Elm as Elm exposing (Binder, Expr(..), Program)
-import Prover.Spec as Spec exposing (Formula(..), IntAxiom, Rule(..), Theorem)
+import Prover.Spec as Spec exposing (Environment, Formula(..), IntAxiom, Rule(..), Theorem)
 
 
 type alias Fact =
@@ -91,7 +92,7 @@ type alias Certificate =
 steps of `Elm.stepTotal`. Running out of fuel simply stops early and can never
 manufacture an unsound equality.
 -}
-reduce : Int -> Program -> Expr -> Expr
+reduce : Int -> Environment -> Expr -> Expr
 reduce fuel prog expr =
     let
         ( _, _, end ) =
@@ -100,7 +101,7 @@ reduce fuel prog expr =
     end
 
 
-reductionSteps : Int -> Program -> Expr -> List ( Rule, List Int )
+reductionSteps : Int -> Environment -> Expr -> List ( Rule, List Int )
 reductionSteps fuel prog expr =
     let
         ( steps, _, _ ) =
@@ -127,12 +128,12 @@ factsOf thms =
     thms
 
 
-checkNode : Program -> Array Fact -> CertNode -> Maybe Fact
+checkNode : Environment -> Array Fact -> CertNode -> Maybe Fact
 checkNode prog table node =
     replayNode prog table node
 
 
-replayNode : Program -> Array Theorem -> CertNode -> Maybe Theorem
+replayNode : Environment -> Array Theorem -> CertNode -> Maybe Theorem
 replayNode prog table node =
     let
         base =
@@ -153,7 +154,7 @@ replayNode prog table node =
             Spec.replayStepsLoop prog added table Nothing
 
 
-replayReduce : Int -> Program -> Expr -> Maybe Theorem
+replayReduce : Int -> Environment -> Expr -> Maybe Theorem
 replayReduce fuel prog expr =
     if Elm.validFuel fuel then
         Spec.prove prog (Spec.FEq expr (reduce fuel prog expr)) (reductionSteps fuel prog expr)
@@ -162,12 +163,12 @@ replayReduce fuel prog expr =
         Nothing
 
 
-foldNodes : Program -> Array Fact -> List CertNode -> Maybe (Array Fact)
+foldNodes : Environment -> Array Fact -> List CertNode -> Maybe (Array Fact)
 foldNodes prog table nodes =
     replayNodes prog table nodes
 
 
-replayNodes : Program -> Array Theorem -> List CertNode -> Maybe (Array Theorem)
+replayNodes : Environment -> Array Theorem -> List CertNode -> Maybe (Array Theorem)
 replayNodes prog table nodes =
     case nodes of
         [] ->
@@ -182,16 +183,16 @@ replayNodes prog table nodes =
                     Nothing
 
 
-replayCert : Program -> Formula -> Certificate -> Maybe Theorem
+replayCert : Environment -> Formula -> Certificate -> Maybe Theorem
 replayCert prog goal cert =
     if cert.goal /= goal then
         Nothing
 
     else
-        Spec.prove prog goal (Maybe.withDefault [] (expandToSpec prog cert))
+        expandToSpec prog cert |> Maybe.andThen (Spec.prove prog goal)
 
 
-replayAccept : Program -> Formula -> Certificate -> Bool
+replayAccept : Environment -> Formula -> Certificate -> Bool
 replayAccept prog goal cert =
     case replayCert prog goal cert of
         Just _ ->
@@ -205,12 +206,13 @@ replayAccept prog goal cert =
 kernel. An invalid expansion supplies no derivation. No erased table or
 producer verdict can cause acceptance.
 -}
-accept : Program -> Formula -> Certificate -> Bool
+accept : Environment -> Formula -> Certificate -> Bool
 accept prog goal cert =
     if cert.goal /= goal then
         False
 
     else
+        -- fallback-ok: Failed expansion denotes the empty trace, which derives nothing.
         Spec.derives prog goal (Maybe.withDefault [] (expandToSpec prog cert))
 
 
@@ -221,18 +223,18 @@ type alias Trace =
     }
 
 
-expandToSpec : Program -> Certificate -> Maybe (List ( Rule, List Int ))
+expandToSpec : Environment -> Certificate -> Maybe (List ( Rule, List Int ))
 expandToSpec prog cert =
     expandNodesLoop prog cert.nodes Array.empty [] 0
 
 
-expandNodesLoop : Program -> List CertNode -> Array Int -> List ( Rule, List Int ) -> Int -> Maybe (List ( Rule, List Int ))
+expandNodesLoop : Environment -> List CertNode -> Array Int -> List ( Rule, List Int ) -> Int -> Maybe (List ( Rule, List Int ))
 expandNodesLoop prog nodes idxMap specSteps nextIdx =
     expandFold prog nodes (Just { indices = idxMap, reversed = specSteps, next = nextIdx })
         |> Maybe.map (\trace -> List.reverse trace.reversed)
 
 
-expandFold : Program -> List CertNode -> Maybe Trace -> Maybe Trace
+expandFold : Environment -> List CertNode -> Maybe Trace -> Maybe Trace
 expandFold prog nodes state =
     case nodes of
         [] ->
@@ -242,7 +244,7 @@ expandFold prog nodes state =
             expandFold prog rest (expandStep prog node state)
 
 
-expandStep : Program -> CertNode -> Maybe Trace -> Maybe Trace
+expandStep : Environment -> CertNode -> Maybe Trace -> Maybe Trace
 expandStep prog node state =
     case state of
         Nothing ->
@@ -269,7 +271,7 @@ expandStep prog node state =
                             }
 
 
-expandOneNode : Program -> Array Int -> Int -> CertNode -> Maybe ( List ( Rule, List Int ), Int )
+expandOneNode : Environment -> Array Int -> Int -> CertNode -> Maybe ( List ( Rule, List Int ), Int )
 expandOneNode prog idxMap baseIdx node =
     expandUsing prog (\i -> Array.get i idxMap) baseIdx node
 
@@ -279,7 +281,7 @@ single baseIdx rule premises =
     Just ( [ ( rule, premises ) ], baseIdx )
 
 
-expandUsing : Program -> (Int -> Maybe Int) -> Int -> CertNode -> Maybe ( List ( Rule, List Int ), Int )
+expandUsing : Environment -> (Int -> Maybe Int) -> Int -> CertNode -> Maybe ( List ( Rule, List Int ), Int )
 expandUsing prog mapIdx baseIdx node =
     case node of
         NTrueIntro ->
@@ -386,7 +388,7 @@ expandUsing prog mapIdx baseIdx node =
             single baseIdx (RIntAxiom ax) []
 
 
-computeExpansion : Program -> Int -> Int -> Int -> Expr -> Expr -> Maybe ( List ( Rule, List Int ), Int )
+computeExpansion : Environment -> Int -> Int -> Int -> Expr -> Expr -> Maybe ( List ( Rule, List Int ), Int )
 computeExpansion prog baseIdx fuelL fuelR lhs rhs =
     let
         ( lSteps, lIdx, lEnd ) =
@@ -426,33 +428,49 @@ ticks remaining acc =
         ticks (remaining - 1) (() :: acc)
 
 
-expandReduceChain : Program -> Int -> Expr -> Int -> ( List ( Rule, List Int ), Int, Expr )
+{-| All proof construction and expansion stops before exposing an oversized
+reduct to equality, printing or another transition. Substitution can share
+a small graph whose unfolded term already exceeds the limit.
+-}
+boundedStep : (Program -> Expr -> Maybe Expr) -> Environment -> Expr -> Maybe Expr
+boundedStep step env current =
+    if Elm.withinTermBudget current then
+        case step (Spec.program env) current of
+            Just next ->
+                if Elm.withinTermBudget next then
+                    Just next
+
+                else
+                    Nothing
+
+            Nothing ->
+                Nothing
+
+    else
+        Nothing
+
+
+expandReduceChain : Environment -> Int -> Expr -> Int -> ( List ( Rule, List Int ), Int, Expr )
 expandReduceChain prog fuel startExpr startIdx =
     let
         initial =
             [ ( RRefl startExpr, [] ) ]
     in
-    if fuel <= 0 || not (Elm.validFuel fuel) || not (Elm.withinTermBudget startExpr) || Elm.stepTotal prog startExpr == Nothing then
+    if fuel <= 0 || not (Elm.validFuel fuel) || boundedStep Elm.stepTotal prog startExpr == Nothing then
         ( initial, startIdx, startExpr )
 
     else
         expandReduceLoop prog (ticks fuel []) startExpr initial startIdx
 
 
-expandReduceLoop : Program -> List () -> Expr -> List ( Rule, List Int ) -> Int -> ( List ( Rule, List Int ), Int, Expr )
+expandReduceLoop : Environment -> List () -> Expr -> List ( Rule, List Int ) -> Int -> ( List ( Rule, List Int ), Int, Expr )
 expandReduceLoop prog schedule cur steps curEqIdx =
     case schedule of
         [] ->
             ( List.reverse steps, curEqIdx, cur )
 
         _ :: rest ->
-            case
-                if Elm.withinTermBudget cur then
-                    Elm.stepTotal prog cur
-
-                else
-                    Nothing
-            of
+            case boundedStep Elm.stepTotal prog cur of
                 Nothing ->
                     ( List.reverse steps, curEqIdx, cur )
 

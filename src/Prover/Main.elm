@@ -1,7 +1,14 @@
 port module Prover.Main exposing
-    ( decodeCertificate
+    ( Command(..)
+    , Report
+    , Row
+    , decodeBundle
+    , decodeCertificate
+    , encodeBundle
     , encodeCertificate
+    , encodeReport
     , main
+    , runCommand
     )
 
 {-| Headless `Platform.worker` bridge for the `elm-prove` CLI.
@@ -19,8 +26,14 @@ import Json.Decode as JD exposing (Decoder)
 import Json.Encode as JE
 import Prover.Check exposing (CertNode(..), Certificate)
 import Prover.Elm as Elm exposing (Binder, Expr(..), Pattern(..), PrimOp(..), Sort(..))
-import Prover.Prove as Prove exposing (ProofResult, SourceFile, VerifyReport)
-import Prover.Spec exposing (Formula(..), IntAxiom(..))
+import Prover.Input as Input
+import Prover.Int64 as I
+import Prover.Lower exposing (SourceFile)
+import Prover.Numeric as Num
+import Prover.Prove as Prove
+import Prover.Spec as Spec exposing (Formula(..), IntAxiom(..))
+import Prover.Targets as Targets exposing (Targets(..))
+import Prover.Verification exposing (Kind(..), ProofResult(..), Status(..), VerifyReport, details, status)
 
 
 port request : (JE.Value -> msg) -> Sub msg
@@ -58,9 +71,9 @@ update msg model =
 
 
 type Command
-    = CmdCheck { requireSpec : Bool, includeCertificates : Bool, files : List SourceFile }
+    = CmdCheck { targets : Targets (), requireSpec : Bool, includeCertificates : Bool, files : List SourceFile }
     | CmdSelfCheck { includeCertificates : Bool, files : List SourceFile }
-    | CmdReplay { requireSpec : Bool, files : List SourceFile, entries : List ReplayEntry }
+    | CmdReplay { requireSpec : Bool, files : List SourceFile, entries : Targets (List ReplayEntry) }
 
 
 type alias ReplayEntry =
@@ -76,31 +89,24 @@ handleRequest raw =
             JE.object
                 [ ( "ok", JE.bool False )
                 , ( "results", JE.list identity [] )
-                , ( "errors", JE.list JE.string [ "Invalid CLI request JSON: " ++ JD.errorToString err ] )
+                , ( "errors", JE.list JE.string [ "Invalid CLI request JSON: " ++ Input.problem err ] )
                 ]
 
-        Ok (CmdCheck req) ->
-            let
-                report =
-                    Prove.verifyProject { requireSpec = req.requireSpec } req.files
-            in
-            encodeReport req.includeCertificates report
-
-        Ok (CmdSelfCheck req) ->
-            let
-                report =
-                    Prove.verifySelfCheck req.files
-            in
-            encodeReport req.includeCertificates report
-
-        Ok (CmdReplay req) ->
-            handleReplay req
+        Ok command ->
+            encodeReport (runCommand command)
 
 
-handleReplay : { requireSpec : Bool, files : List SourceFile, entries : List ReplayEntry } -> JE.Value
-handleReplay req =
-    Prove.replayProject { requireSpec = req.requireSpec } req.files req.entries
-        |> encodeReport False
+runCommand : Command -> Targets Report
+runCommand command =
+    case command of
+        CmdCheck req ->
+            Targets.map (\target () -> summarize req.requireSpec req.includeCertificates (Prove.verifyProjectFor target req.files)) req.targets
+
+        CmdSelfCheck req ->
+            Single Num.Exact (summarize True req.includeCertificates (Prove.verifySelfCheck req.files))
+
+        CmdReplay req ->
+            Targets.map (\target entries -> summarize req.requireSpec False (Prove.replayProjectFor target req.files entries)) req.entries
 
 
 
@@ -125,11 +131,66 @@ safeInt =
     JD.int
         |> JD.andThen
             (\i ->
-                if Elm.isSafeInt i then
+                if Elm.isSafeInt i && not (i == 0 && 1 / toFloat i < 0) then
                     JD.succeed i
 
                 else
                     JD.fail "Expected a safe integer"
+            )
+
+
+{-| Wide native results cross JSON as signed, canonical decimal strings.
+A round trip rejects aliases and values that wrapped during parsing.
+-}
+wideInt : Decoder Expr
+wideInt =
+    let
+        value s =
+            let
+                digit c =
+                    Char.toCode c - Char.toCode '0'
+
+                negative =
+                    String.startsWith "-" s
+
+                digits =
+                    String.toList
+                        (if negative then
+                            String.dropLeft 1 s
+
+                         else
+                            s
+                        )
+
+                step n acc =
+                    Maybe.map3 (\x base d -> I.add (I.multiply x base) d) acc (I.fromSafe 10) (I.fromSafe (digit n))
+            in
+            if String.length s > 20 then
+                Nothing
+
+            else
+                List.foldl step (Just I.zero) digits
+                    |> Maybe.map
+                        (if negative then
+                            I.opposite
+
+                         else
+                            identity
+                        )
+    in
+    JD.string
+        |> JD.andThen
+            (\s ->
+                case value s of
+                    Just n ->
+                        if I.toSafe n == Nothing && I.toString n == s then
+                            JD.succeed (EWide n)
+
+                        else
+                            JD.fail "Expected a canonical wide signed integer"
+
+                    Nothing ->
+                        JD.fail "Invalid native integer"
             )
 
 
@@ -153,48 +214,69 @@ scalar =
             (\s ->
                 case String.uncons s of
                     Just ( ch, "" ) ->
-                        let
-                            code =
-                                Char.toCode ch
-                        in
-                        if (code < 0xD800 || code > 0xDFFF) && String.fromChar (Char.fromCode code) == s then
+                        if Elm.validScalar ch then
                             JD.succeed ch
 
                         else
                             JD.fail "Invalid Unicode scalar"
 
+                    -- fallback-ok: A character must contain exactly one scalar.
                     _ ->
                         JD.fail "Expected one character"
             )
 
 
+scalarString : Decoder String
+scalarString =
+    JD.string
+        |> JD.andThen
+            (\s ->
+                if Elm.validString s then
+                    JD.succeed s
+
+                else
+                    JD.fail "Invalid Unicode scalar"
+            )
+
+
 decodeCommand : Decoder Command
 decodeCommand =
-    JD.map3 (\cmd rs ic -> ( cmd, rs, ic ))
+    let
+        command cmd rs ic requested =
+            let
+                files =
+                    JD.field "files" (JD.list decodeSourceFile)
+            in
+            case cmd of
+                "check" ->
+                    JD.map (\fs -> CmdCheck { targets = Targets.check requested, requireSpec = rs, includeCertificates = ic, files = fs }) files
+
+                "self-check" ->
+                    if requested == Nothing then
+                        JD.map (\fs -> CmdSelfCheck { includeCertificates = ic, files = fs }) files
+
+                    else
+                        JD.fail "self-check uses the pinned mathematical interpretation"
+
+                "replay" ->
+                    decodeBundle rs requested
+
+                other ->
+                    JD.fail ("Unknown command: " ++ other)
+    in
+    JD.map4 command
         (JD.field "command" JD.string)
         (optionalBool "requireSpec")
         (optionalBool "includeCertificates")
-        |> JD.andThen
-            (\( cmd, rs, ic ) ->
-                let
-                    files =
-                        JD.field "files" (JD.list decodeSourceFile)
-                in
-                case cmd of
-                    "check" ->
-                        JD.map (\fs -> CmdCheck { requireSpec = rs, includeCertificates = ic, files = fs }) files
+        Targets.request
+        |> JD.andThen identity
 
-                    "self-check" ->
-                        JD.map (\fs -> CmdSelfCheck { includeCertificates = ic, files = fs }) files
 
-                    "replay" ->
-                        JD.map2 (\fs es -> CmdReplay { requireSpec = rs, files = fs, entries = es })
-                            files
-                            (JD.field "certificates" (JD.list decodeReplayEntry))
-
-                    other ->
-                        JD.fail ("Unknown command: " ++ other)
-            )
+decodeBundle : Bool -> Maybe (Targets ()) -> Decoder Command
+decodeBundle requireSpec requested =
+    JD.map2 (\fs es -> CmdReplay { requireSpec = requireSpec, files = fs, entries = es })
+        (JD.field "files" (JD.list decodeSourceFile))
+        (Targets.decode requested (JD.list decodeReplayEntry))
 
 
 decodeSourceFile : Decoder SourceFile
@@ -211,8 +293,30 @@ decodeReplayEntry =
         (JD.field "certificate" decodeCertificate)
 
 
-encodeReport : Bool -> VerifyReport -> JE.Value
-encodeReport includeCerts report =
+type alias Report =
+    { status : Status
+    , results : List Row
+    , errors : List String
+    , nonTotalFunctions : List String
+    }
+
+
+type alias Row =
+    { moduleName : String
+    , name : String
+    , kind : String
+    , goal : String
+    , passed : Bool
+    , specVerified : Bool
+    , nodeCount : Int
+    , specStepCount : Int
+    , message : String
+    , certificate : Maybe Certificate
+    }
+
+
+summarize : Bool -> Bool -> VerifyReport -> Report
+summarize showSteps includeCerts report =
     let
         nonTotal =
             Dict.toList report.program.funcs
@@ -225,39 +329,181 @@ encodeReport includeCerts report =
                             Nothing
                     )
     in
-    JE.object
-        [ ( "ok", JE.bool report.ok )
-        , ( "results", JE.list (encodeResult includeCerts) report.results )
-        , ( "errors", JE.list JE.string report.errors )
-        , ( "nonTotalFunctions", JE.list JE.string nonTotal )
-        ]
+    { status = status report
+    , results = List.map (summarizeResult showSteps includeCerts) report.results
+    , errors = report.errors
+    , nonTotalFunctions = nonTotal
+    }
 
 
-encodeResult : Bool -> ProofResult -> JE.Value
-encodeResult includeCerts r =
+summarizeResult : Bool -> Bool -> ProofResult -> Row
+summarizeResult showSteps includeCerts result =
     let
-        base =
-            [ ( "moduleName", JE.string r.moduleName )
-            , ( "name", JE.string r.name )
-            , ( "kind", JE.string r.kind )
-            , ( "goal", JE.string r.goal )
-            , ( "passed", JE.bool r.passed )
-            , ( "specVerified", JE.bool r.specVerified )
-            , ( "nodeCount", JE.int r.nodeCount )
-            , ( "specStepCount", JE.int r.specStepCount )
-            , ( "message", JE.string r.message )
-            ]
+        kindName kind =
+            case kind of
+                TheoremProof ->
+                    "theorem"
+
+                Measure ->
+                    "measure"
+
+                Contract ->
+                    "requires"
+
+        row source kind goal passed steps message certificate =
+            { moduleName = source.moduleName
+            , name = source.name
+            , kind = kind
+            , goal = goal
+            , passed = passed
+            , specVerified = steps > 0
+
+            -- fallback-ok: A result without evidence has no certificate nodes.
+            , nodeCount = Maybe.map (.nodes >> List.length) certificate |> Maybe.withDefault 0
+            , specStepCount = steps
+            , message = message
+            , certificate =
+                if includeCerts then
+                    certificate
+
+                else
+                    Nothing
+            }
     in
-    if includeCerts then
-        case r.certificate of
-            Just cert ->
-                JE.object (base ++ [ ( "certificate", encodeCertificate cert ) ])
+    case result of
+        Rejected source kind goal message ->
+            row source (kindName kind) goal False 0 message Nothing
 
-            Nothing ->
-                JE.object base
+        Registered source description ->
+            row source "registration" description True 0 "Registered without proof obligations" Nothing
 
-    else
-        JE.object base
+        Verified proof ->
+            let
+                evidence =
+                    details proof
+
+                steps =
+                    if showSteps || evidence.kind == Measure then
+                        evidence.specStepCount
+
+                    else
+                        0
+
+                message =
+                    if steps > 0 then
+                        "Verified by Check.accept + Spec.replaySteps"
+
+                    else
+                        "Verified by Check.accept"
+            in
+            row evidence.source (kindName evidence.kind) (Spec.formulaToString evidence.certificate.goal) True steps message (Just evidence.certificate)
+
+
+encodeReport : Targets Report -> JE.Value
+encodeReport reports =
+    let
+        encodeRow row =
+            JE.object
+                ([ ( "moduleName", JE.string row.moduleName )
+                 , ( "name", JE.string row.name )
+                 , ( "kind", JE.string row.kind )
+                 , ( "goal", JE.string row.goal )
+                 , ( "passed", JE.bool row.passed )
+                 , ( "specVerified", JE.bool row.specVerified )
+                 , ( "nodeCount", JE.int row.nodeCount )
+                 , ( "specStepCount", JE.int row.specStepCount )
+                 , ( "message", JE.string row.message )
+                 ]
+                    ++ (case row.certificate of
+                            Just cert ->
+                                [ ( "certificate", encodeCertificate cert ) ]
+
+                            Nothing ->
+                                []
+                       )
+                )
+
+        one target report =
+            JE.object
+                [ ( "ok", JE.bool (report.status == Proved) )
+                , ( "target", JE.string (Num.name target) )
+                , ( "interpretation", JE.string (Num.identityOf target) )
+                , ( "status"
+                  , JE.string
+                        (case report.status of
+                            Proved ->
+                                "verified"
+
+                            RegisteredOnly ->
+                                "registered"
+
+                            Unproved ->
+                                "unproved"
+
+                            Invalid ->
+                                "error"
+                        )
+                  )
+                , ( "results", JE.list encodeRow report.results )
+                , ( "errors", JE.list JE.string report.errors )
+                , ( "nonTotalFunctions", JE.list JE.string report.nonTotalFunctions )
+                ]
+    in
+    case reports of
+        Single target report ->
+            one target report
+
+        Both js native ->
+            JE.object
+                [ ( "ok", JE.bool (js.status == Proved && native.status == Proved) )
+                , ( "target", JE.string "all" )
+                , ( "targets", JE.list identity (Targets.items (Targets.map one reports)) )
+                ]
+
+
+encodeBundle : List SourceFile -> Targets Report -> Result String String
+encodeBundle files reports =
+    let
+        source file =
+            JE.object [ ( "path", JE.string file.path ), ( "content", JE.string file.content ) ]
+
+        entry row =
+            Maybe.map (\cert -> JE.object [ ( "name", JE.string (row.moduleName ++ "." ++ row.name) ), ( "certificate", encodeCertificate cert ) ]) row.certificate
+
+        trace _ report =
+            let
+                proofs =
+                    List.filter (\row -> row.kind /= "registration") report.results
+
+                entries =
+                    List.filterMap entry proofs
+            in
+            if report.status /= Proved || List.length entries /= List.length proofs then
+                Err "Incomplete certificate export"
+
+            else if List.isEmpty proofs then
+                Err "No proof certificates to export"
+
+            else
+                Ok (JE.list identity entries)
+
+        recorded target entries =
+            JE.object [ ( "target", JE.string (Num.name target) ), ( "certificates", entries ) ]
+
+        bundle sets =
+            case sets of
+                Single Num.Exact entries ->
+                    JE.object [ ( "files", JE.list source files ), ( "certificates", entries ) ]
+
+                -- fallback-ok: Runtime bundles have versioned, independent traces.
+                _ ->
+                    JE.object
+                        [ ( "files", JE.list source files )
+                        , ( "interpretation", JE.string (Targets.version sets) )
+                        , ( "targets", JE.list identity (Targets.items (Targets.map recorded sets)) )
+                        ]
+    in
+    Targets.map trace reports |> Targets.sequence |> Result.map (bundle >> JE.encode 0 >> (\s -> s ++ "\n"))
 
 
 
@@ -578,6 +824,7 @@ encodeSort sort =
             JE.object [ ( "name", JE.string n ), ( "args", JE.list encodeSort args ) ]
 
         Fields open fs ->
+            -- fallback-ok: A closed row is encoded as JSON null.
             JE.object [ ( "row", Maybe.map JE.string open |> Maybe.withDefault JE.null ), ( "fields", JE.list (\( k, t ) -> JE.object [ ( "k", JE.string k ), ( "sort", encodeSort t ) ]) fs ) ]
 
 
@@ -586,25 +833,26 @@ decodeRequirement =
     JD.string
         |> JD.andThen
             (\name ->
-                [ Elm.Ordered, Elm.Equality, Elm.Appendable, Elm.OrderedAppend, Elm.EqualityAppend ]
+                [ Elm.Numeric, Elm.Ordered, Elm.Equality, Elm.Appendable, Elm.OrderedAppend, Elm.EqualityAppend ]
                     |> List.filter (\r -> Elm.requirementName r == name)
                     |> List.head
                     |> Maybe.map JD.succeed
+                    -- fallback-ok: An unknown type constraint is a decoding error.
                     |> Maybe.withDefault (JD.fail "Invalid type constraint")
             )
 
 
 decodeSort : Decoder Sort
 decodeSort =
-    JD.lazy
-        (\() ->
+    Input.recursive
+        (\child ->
             JD.oneOf
                 [ JD.map Generic (JD.field "var" JD.string)
                 , JD.map2 Restricted (JD.field "require" decodeRequirement) (JD.field "variable" JD.string)
-                , JD.map2 Named (JD.field "name" JD.string) (JD.field "args" (JD.list decodeSort))
+                , JD.map2 Named (JD.field "name" JD.string) (JD.field "args" (JD.list child))
                 , JD.map2 Fields
                     (JD.field "row" (JD.nullable JD.string))
-                    (JD.field "fields" (JD.list (JD.map2 Tuple.pair (JD.field "k" JD.string) (JD.field "sort" decodeSort))))
+                    (JD.field "fields" (JD.list (JD.map2 Tuple.pair (JD.field "k" JD.string) (JD.field "sort" child))))
                 ]
         )
 
@@ -648,8 +896,8 @@ encodeFormula formula =
 
 decodeFormula : Decoder Formula
 decodeFormula =
-    JD.lazy
-        (\() ->
+    Input.recursive
+        (\child ->
             JD.field "tag" JD.string
                 |> JD.andThen
                     (\tag ->
@@ -670,22 +918,22 @@ decodeFormula =
                                 JD.map2 FEval (JD.field "a" decodeExpr) (JD.field "b" decodeExpr)
 
                             "FNot" ->
-                                JD.map FNot (JD.field "p" decodeFormula)
+                                JD.map FNot (JD.field "p" child)
 
                             "FAnd" ->
-                                JD.map2 FAnd (JD.field "p" decodeFormula) (JD.field "q" decodeFormula)
+                                JD.map2 FAnd (JD.field "p" child) (JD.field "q" child)
 
                             "FOr" ->
-                                JD.map2 FOr (JD.field "p" decodeFormula) (JD.field "q" decodeFormula)
+                                JD.map2 FOr (JD.field "p" child) (JD.field "q" child)
 
                             "FImplies" ->
-                                JD.map2 FImplies (JD.field "p" decodeFormula) (JD.field "q" decodeFormula)
+                                JD.map2 FImplies (JD.field "p" child) (JD.field "q" child)
 
                             "FForAll" ->
-                                JD.map2 FForAll (JD.field "x" decodeBinder) (JD.field "p" decodeFormula)
+                                JD.map2 FForAll (JD.field "x" decodeBinder) (JD.field "p" child)
 
                             "FExists" ->
-                                JD.map2 FExists (JD.field "x" decodeBinder) (JD.field "p" decodeFormula)
+                                JD.map2 FExists (JD.field "x" decodeBinder) (JD.field "p" child)
 
                             other ->
                                 JD.fail ("Unknown Formula tag: " ++ other)
@@ -858,6 +1106,9 @@ encodeExpr expr =
         EInt n ->
             JE.object [ ( "tag", JE.string "EInt" ), ( "n", JE.int n ) ]
 
+        EWide n ->
+            JE.object [ ( "tag", JE.string "EWide" ), ( "n", JE.string (I.toString n) ) ]
+
         EBool b ->
             JE.object [ ( "tag", JE.string "EBool" ), ( "b", JE.bool b ) ]
 
@@ -896,6 +1147,7 @@ encodeExpr expr =
             JE.object [ ( "tag", JE.string "EApp" ), ( "f", encodeExpr f ), ( "a", encodeExpr a ) ]
 
         ELet x signature rhs b ->
+            -- fallback-ok: An unannotated let has an explicit null signature.
             JE.object [ ( "tag", JE.string "ELet" ), ( "x", JE.string x ), ( "signature", Maybe.map encodeSort signature |> Maybe.withDefault JE.null ), ( "rhs", encodeExpr rhs ), ( "b", encodeExpr b ) ]
 
         EIf c t f ->
@@ -914,8 +1166,8 @@ encodeExpr expr =
 
 decodeExpr : Decoder Expr
 decodeExpr =
-    JD.lazy
-        (\() ->
+    Input.recursive
+        (\child ->
             JD.field "tag" JD.string
                 |> JD.andThen
                     (\tag ->
@@ -924,7 +1176,7 @@ decodeExpr =
                                 JD.map EGlobal (JD.field "x" JD.string)
 
                             "EList" ->
-                                JD.map2 Elm.listFrom (JD.field "items" (JD.list decodeExpr)) (JD.field "tail" decodeExpr)
+                                JD.map2 Elm.listFrom (JD.field "items" (JD.list child)) (JD.field "tail" child)
 
                             "EVar" ->
                                 JD.map EVar (JD.field "x" JD.string)
@@ -932,11 +1184,14 @@ decodeExpr =
                             "EInt" ->
                                 JD.map EInt (JD.field "n" safeInt)
 
+                            "EWide" ->
+                                JD.field "n" wideInt
+
                             "EBool" ->
                                 JD.map EBool (JD.field "b" JD.bool)
 
                             "EString" ->
-                                JD.map EString (JD.field "s" JD.string)
+                                JD.map EString (JD.field "s" scalarString)
 
                             "EChar" ->
                                 JD.map EChar (JD.field "c" scalar)
@@ -945,40 +1200,40 @@ decodeExpr =
                                 JD.succeed EUnit
 
                             "ECtor" ->
-                                JD.map2 ECtor (JD.field "c" JD.string) (JD.field "args" (JD.list decodeExpr))
+                                JD.map2 ECtor (JD.field "c" JD.string) (JD.field "args" (JD.list child))
 
                             "ERecord" ->
-                                JD.map ERecord (JD.field "fs" (JD.list (JD.map2 Tuple.pair (JD.field "k" JD.string) (JD.field "v" decodeExpr))))
+                                JD.map ERecord (JD.field "fs" (JD.list (JD.map2 Tuple.pair (JD.field "k" JD.string) (JD.field "v" child))))
 
                             "EAccess" ->
-                                JD.map2 EAccess (JD.field "r" decodeExpr) (JD.field "f" JD.string)
+                                JD.map2 EAccess (JD.field "r" child) (JD.field "f" JD.string)
 
                             "EUpdate" ->
                                 JD.map2 EUpdate
-                                    (JD.field "r" decodeExpr)
-                                    (JD.field "fs" (JD.list (JD.map2 Tuple.pair (JD.field "k" JD.string) (JD.field "v" decodeExpr))))
+                                    (JD.field "r" child)
+                                    (JD.field "fs" (JD.list (JD.map2 Tuple.pair (JD.field "k" JD.string) (JD.field "v" child))))
 
                             "ELam" ->
-                                JD.map2 ELam (JD.field "x" JD.string) (JD.field "b" decodeExpr)
+                                JD.map2 ELam (JD.field "x" JD.string) (JD.field "b" child)
 
                             "EApp" ->
-                                JD.map2 EApp (JD.field "f" decodeExpr) (JD.field "a" decodeExpr)
+                                JD.map2 EApp (JD.field "f" child) (JD.field "a" child)
 
                             "ELet" ->
-                                JD.map4 ELet (JD.field "x" JD.string) (JD.field "signature" (JD.nullable decodeSort)) (JD.field "rhs" decodeExpr) (JD.field "b" decodeExpr)
+                                JD.map4 ELet (JD.field "x" JD.string) (JD.field "signature" (JD.nullable decodeSort)) (JD.field "rhs" child) (JD.field "b" child)
 
                             "EIf" ->
-                                JD.map3 EIf (JD.field "c" decodeExpr) (JD.field "t" decodeExpr) (JD.field "f" decodeExpr)
+                                JD.map3 EIf (JD.field "c" child) (JD.field "t" child) (JD.field "f" child)
 
                             "ECase" ->
                                 JD.map2 ECase
-                                    (JD.field "s" decodeExpr)
-                                    (JD.field "arms" (JD.list (JD.map2 Tuple.pair (JD.field "p" decodePattern) (JD.field "b" decodeExpr))))
+                                    (JD.field "s" child)
+                                    (JD.field "arms" (JD.list (JD.map2 Tuple.pair (JD.field "p" decodePattern) (JD.field "b" child))))
 
                             "EPrim" ->
                                 JD.map2 EPrim
                                     (JD.field "op" decodePrimOp)
-                                    (JD.field "args" (JD.list decodeExpr))
+                                    (JD.field "args" (JD.list child))
 
                             other ->
                                 JD.fail ("Unknown Expr tag: " ++ other)
@@ -1022,8 +1277,8 @@ encodePattern pat =
 
 decodePattern : Decoder Pattern
 decodePattern =
-    JD.lazy
-        (\() ->
+    Input.recursive
+        (\child ->
             JD.field "tag" JD.string
                 |> JD.andThen
                     (\tag ->
@@ -1041,7 +1296,7 @@ decodePattern =
                                 JD.map PBool (JD.field "b" JD.bool)
 
                             "PString" ->
-                                JD.map PString (JD.field "s" JD.string)
+                                JD.map PString (JD.field "s" scalarString)
 
                             "PChar" ->
                                 JD.map PChar (JD.field "c" scalar)
@@ -1050,13 +1305,13 @@ decodePattern =
                                 JD.succeed PUnit
 
                             "PCtor" ->
-                                JD.map2 PCtor (JD.field "c" JD.string) (JD.field "ps" (JD.list decodePattern))
+                                JD.map2 PCtor (JD.field "c" JD.string) (JD.field "ps" (JD.list child))
 
                             "PRecord" ->
                                 JD.map PRecord (JD.field "fields" (JD.list (JD.map2 Tuple.pair (JD.field "k" JD.string) (JD.field "x" JD.string))))
 
                             "PAs" ->
-                                JD.map2 PAs (JD.field "inner" decodePattern) (JD.field "x" JD.string)
+                                JD.map2 PAs (JD.field "inner" child) (JD.field "x" JD.string)
 
                             other ->
                                 JD.fail ("Unknown Pattern tag: " ++ other)

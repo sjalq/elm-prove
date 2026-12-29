@@ -6,14 +6,21 @@
     "elm-prove": "./bin/elm-prove.js"
   },
   "scripts": {
-    "build": "elm make src/Prover/Main.elm --optimize --output=dist/elm-prove.js",
-    "build:dev": "elm make src/Prover/Main.elm --output=dist/elm-prove.js",
+    "build": "elm make src/Prover/Main.elm src/Prover/Cli.elm --optimize --output=dist/elm-prove.js",
+    "build:dev": "elm make src/Prover/Main.elm src/Prover/Cli.elm --output=dist/elm-prove.js",
     "self-check": "node bin/elm-prove.js self-check",
+    "test:sources": "node tests/run-elm-tests.js sources",
     "test:elm": "node tests/run-elm-tests.js",
-    "test:cli": "node --test tests/cli.test.js tests/regressions.test.js",
-    "test": "npm run build && npm run test:sources && npm run test:elm && npm run test:cli && npm run self-check",
+    "test:cli": "node tests/run-elm-tests.js test-cli",
+    "test:architecture": "node tests/run-elm-tests.js architecture",
+    "test:boundaries": "node tests/run-elm-tests.js boundaries",
+    "test:eco": "node tests/run-elm-tests.js eco",
+    "test:differential": "node tests/run-elm-tests.js differential",
+    "test:mutate": "node tests/run-elm-tests.js mutate",
+    "test": "node tests/run-elm-tests.js all",
+    "test:release": "node tests/run-elm-tests.js release",
     "prepack": "npm run build",
-    "test:sources": "elm make proofs/ElmProof.elm proofs/CheckProof.elm library/src/Proof.elm --output=/dev/null && (cd examples/stack && elm make proofs/StackProofs.elm --output=/dev/null) && (cd examples/ledger && elm make proofs/OperationLedgerProofs.elm --output=/dev/null) && (cd examples/merge && elm make proofs/MergeProofs.elm --output=/dev/null)"
+    "prepublishOnly": "npm run test:release"
   },
   "license": "BSD-3-Clause",
   "files": [

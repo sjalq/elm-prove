@@ -78,10 +78,23 @@ claim _ _ =
 
 {-| Propositional equality between two Elm expressions of the same type.
 
-Symbolic integer algebra models exact integers. Applying such an identity
-to a JavaScript execution requires all intermediate additions, subtractions
-and multiplications to stay in the safe integer range. Concrete reductions
-stop at that boundary. Floating-point operations are outside the model.
+The default `--target=exact` proves mathematical integer identities.
+Concrete reductions require safe integers and use stock Elm division
+and modulus. This does not establish behavior on every runtime.
+
+With `--target=js`, input integers range from -(2^53 - 1) to 2^53 - 1.
+Each arithmetic intermediate must remain safe. Integer division narrows
+to signed 32 bits. With `--target=eco-native`, inputs are signed 64-bit
+words. Addition, subtraction and multiplication wrap, so cancellation
+holds even on overflow, but signed order can change. Native division by
+zero and modulus by zero give zero. The minimum divided by -1 wraps.
+Source integer literals must be safe on the verifier host in every mode.
+Floating-point computation is outside these integer interpretations.
+
+`--target=all` checks both runtimes independently. An unproved result
+can mean that bounds were unavailable. Replay rechecks each saved target
+unless you explicitly request a different one. Logical equality here
+is distinct from a compiled `==` expression.
 
 -}
 equal : a -> a -> Prop

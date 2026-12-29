@@ -1,4 +1,4 @@
-module Prover.Self exposing (requirements)
+module Prover.Self exposing (acceptSignature, requirements)
 
 {-| Statements required by the bootstrap check. Construct these independently
 of the proof declarations, their annotations, the checker implementation and
@@ -55,6 +55,21 @@ theorem =
     atom "Prover.Spec.Theorem"
 
 
+environment : Sort
+environment =
+    atom "Prover.Spec.Environment"
+
+
+certificate : Sort
+certificate =
+    record [ ( "goal", formula ), ( "nodes", list node ) ]
+
+
+acceptSignature : Sort
+acceptSignature =
+    arrow environment (arrow formula (arrow certificate bool))
+
+
 program : Sort
 program =
     let
@@ -73,7 +88,7 @@ program =
         signatures =
             table (atom "Prover.Elm.Sort")
     in
-    record [ ( "types", table decl ), ( "funcs", table func ), ( "signatures", signatures ), ( "constructors", signatures ) ]
+    record [ ( "target", atom "Prover.Numeric.Target" ), ( "types", table decl ), ( "funcs", table func ), ( "signatures", signatures ), ( "constructors", signatures ) ]
 
 
 all : List ( String, Sort ) -> Formula -> Formula
@@ -167,9 +182,6 @@ checkerRequirements =
         e =
             EVar "expr"
 
-        cert =
-            record [ ( "goal", formula ), ( "nodes", list node ) ]
-
         step =
             Named "Pair" [ atom "Prover.Spec.Rule", list int ]
 
@@ -177,7 +189,7 @@ checkerRequirements =
             record [ ( "indices", array int ), ( "next", int ), ( "reversed", list step ) ]
 
         prog =
-            ( "prog", program )
+            ( "prog", environment )
 
         table =
             ( "table", array theorem )
@@ -186,7 +198,7 @@ checkerRequirements =
             [ p, g, c ]
 
         params =
-            [ prog, ( "goal", formula ), ( "cert", cert ) ]
+            [ prog, ( "goal", formula ), ( "cert", certificate ) ]
 
         accepted =
             check "accept" args
@@ -361,7 +373,7 @@ checkerRequirements =
                 (extract (check "expandFold" [ p, ns, stateOf indices steps next ]))
             )
       )
-    , ( "expandedTrace", all [ prog, ( "cert", cert ) ] (FEq expanded whole) )
+    , ( "expandedTrace", all [ prog, ( "cert", certificate ) ] (FEq expanded whole) )
     , ( "acceptFoldSound"
       , all params
             (FImplies (FEq accepted (EBool True))
@@ -386,7 +398,7 @@ checkerRequirements =
             )
       )
     , ( "expansionSound"
-      , all [ prog, ( "cert", cert ) ]
+      , all [ prog, ( "cert", certificate ) ]
             (FEq expanded (check "expandNodesLoop" [ p, EAccess c "nodes", EGlobal "Array.empty", ECtor "[]" [], EInt 0 ]))
       )
     ]
@@ -413,7 +425,7 @@ nodeRequirements =
             EVar "base"
 
         params =
-            [ ( "prog", program ), ( "lookup", arrow int (maybe int) ), ( "base", int ) ]
+            [ ( "prog", environment ), ( "lookup", arrow int (maybe int) ), ( "base", int ) ]
 
         expand tag args =
             check "expandUsing" [ p, lookup, base, ECtor ("Prover.Check.N" ++ tag) args ]
@@ -544,7 +556,7 @@ reductionRequirements : List ( String, Formula )
 reductionRequirements =
     let
         prog =
-            ( "prog", program )
+            ( "prog", environment )
 
         p =
             EVar "prog"

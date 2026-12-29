@@ -1,31 +1,39 @@
 module Prover.Typing exposing
     ( Context
-    , allowsEquality
+    , Usage(..)
     , arguments
     , arrow
     , atom
     , bool
     , builtins
+    , charge
     , check
-    , checkDeclaration
-    , compatible
+    , checkGroup
     , constructors
     , ctorScheme
+    , declarationError
     , describe
-    , freshen
+    , freeze
     , generalEnough
+    , hasNumeric
     , inductionConstructors
     , infer
     , inhabited
     , int
-    , isComparable
     , judge
+    , judgeChecked
+    , judgeSorts
+    , mapVariables
+    , releaseVariables
     , result
     , rigid
     , specialize
+    , specializeNumeric
     , substitute
     , typeName
+    , validConstructors
     , validate
+    , variables
     )
 
 {-| First-order type checking for lowered Elm. Signatures are schemes, local
@@ -34,116 +42,87 @@ cycles. The same constraints are used for source checking and LCF rules.
 -}
 
 import Dict exposing (Dict)
+import Prover.Coverage as Coverage
 import Prover.Elm as Elm exposing (Expr(..), Pattern(..), PrimOp(..), Program, Requirement(..), Sort(..))
 import Set exposing (Set)
 
-
 type alias Context =
     Dict String Sort
-
 
 atom : String -> Sort
 atom name =
     Named name []
 
-
 int : Sort
 int =
     atom "Int"
-
 
 bool : Sort
 bool =
     atom "Bool"
 
-
 arrow : Sort -> Sort -> Sort
 arrow a b =
     Named "->" [ a, b ]
 
-
 arguments : Sort -> List Sort
 arguments sort =
     case sort of
-        Named "->" [ a, b ] ->
-            a :: arguments b
+        Named "->" [ a, b ] -> a :: arguments b
 
-        _ ->
-            []
-
+        -- fallback-ok: A non-arrow type has no further arguments.
+        _ -> []
 
 result : Sort -> Sort
 result sort =
     case sort of
-        Named "->" [ _, b ] ->
-            result b
+        Named "->" [ _, b ] -> result b
 
-        _ ->
-            sort
-
+        -- fallback-ok: Stop at the result after removing arrows.
+        _ -> sort
 
 typeName : Sort -> String
 typeName sort =
     case sort of
-        Named name _ ->
-            name
+        Named name _ -> name
 
-        Fields _ _ ->
-            "Record"
+        Fields _ _ -> "Record"
 
-        _ ->
-            ""
-
+        -- fallback-ok: Only named types supply a constructor family.
+        _ -> ""
 
 describe : Sort -> String
 describe sort =
     case sort of
-        Named "->" [ a, b ] ->
-            "(" ++ describe a ++ " -> " ++ describe b ++ ")"
+        Named "->" [ a, b ] -> "(" ++ describe a ++ " -> " ++ describe b ++ ")"
 
-        Named name [] ->
-            name
+        Named name [] -> name
 
-        Named name args ->
-            name ++ "(" ++ String.join ", " (List.map describe args) ++ ")"
+        Named name args -> name ++ "(" ++ String.join ", " (List.map describe args) ++ ")"
 
-        Fields _ fields ->
-            "{" ++ String.join ", " (List.map (\( k, t ) -> k ++ " : " ++ describe t) fields) ++ "}"
+        Fields _ fields -> "{" ++ String.join ", " (List.map (\( k, t ) -> k ++ " : " ++ describe t) fields) ++ "}"
 
-        Generic name ->
-            name
+        Generic name -> name
 
-        Restricted req name ->
-            Elm.requirementName req ++ " " ++ name
+        Restricted req name -> Elm.requirementName req ++ " " ++ name
 
-        Rigid _ name ->
-            name
-
+        Rigid _ name -> name
 
 constructors : Context
 constructors =
     let
-        a =
-            Generic "a"
+        ( a, b, c ) =
+            ( Generic "a", Generic "b", Generic "c" )
 
-        b =
-            Generic "b"
+        comparable =
+            Restricted Ordered "a"
 
-        c =
-            Generic "c"
-
-        list =
-            Named "List" [ a ]
-
-        maybe =
-            Named "Maybe" [ a ]
-
-        outcome =
-            Named "Result" [ a, b ]
+        ( list, maybe, outcome ) =
+            ( Named "List" [ a ], Named "Maybe" [ a ], Named "Result" [ a, b ] )
     in
     Dict.fromList
-        [ ( "$Dict", arrow (Named "List" [ Named "Pair" [ a, b ] ]) (Named "Dict.Dict" [ a, b ]) )
-        , ( "$Set", arrow list (Named "Set.Set" [ a ]) )
+        [ ( "$Dict", arrow (Named "List" [ Named "Pair" [ comparable, b ] ]) (Named "Dict.Dict" [ comparable, b ]) )
+        , ( "$Set", arrow (Named "List" [ comparable ]) (Named "Set.Set" [ comparable ]) )
         , ( "$Array", arrow list (Named "Array.Array" [ a ]) )
         , ( "[]", list )
         , ( "::", arrow a (arrow list list) )
@@ -158,26 +137,21 @@ constructors =
         , ( "GT", atom "Order" )
         ]
 
-
 builtins : Context
 builtins =
     let
         private t =
             case t of
-                Named "Dict.Dict" [ a, b ] ->
-                    Named "List" [ Named "Pair" [ a, b ] ]
+                Named "Dict.Dict" [ a, b ] -> Named "List" [ Named "Pair" [ a, b ] ]
 
-                Named "Set.Set" [ a ] ->
-                    Named "List" [ a ]
+                Named "Set.Set" [ a ] -> Named "List" [ a ]
 
-                Named "Array.Array" [ a ] ->
-                    Named "List" [ a ]
+                Named "Array.Array" [ a ] -> Named "List" [ a ]
 
-                Named "->" [ a, b ] ->
-                    arrow (private a) (private b)
+                Named "->" [ a, b ] -> arrow (private a) (private b)
 
-                _ ->
-                    t
+                -- fallback-ok: Non-collection types keep their public representation.
+                _ -> t
 
         add name signature acc =
             if List.any (\prefix -> String.startsWith prefix name) [ "Dict.", "Set.", "Array." ] then
@@ -188,27 +162,17 @@ builtins =
     in
     Dict.foldl add publicBuiltins publicBuiltins
 
-
 publicBuiltins : Context
 publicBuiltins =
     let
-        a =
-            Generic "a"
+        ( a, b ) =
+            ( Generic "a", Generic "b" )
 
-        b =
-            Generic "b"
+        ( c, d ) =
+            ( Generic "c", Generic "d" )
 
-        c =
-            Generic "c"
-
-        d =
-            Generic "d"
-
-        comparable =
-            Restricted Ordered "a"
-
-        element =
-            Restricted Equality "a"
+        ( number, comparable, element ) =
+            ( Restricted Numeric "a", Restricted Ordered "a", Restricted Equality "a" )
 
         str =
             atom "String"
@@ -225,34 +189,25 @@ publicBuiltins =
         array x =
             Named "Array.Array" [ x ]
 
-        set =
-            Named "Set.Set" [ comparable ]
-
-        dict =
-            Named "Dict.Dict" [ comparable, b ]
+        ( set, dict ) =
+            ( Named "Set.Set" [ comparable ], Named "Dict.Dict" [ comparable, b ] )
 
         fn args output =
             List.foldr arrow output args
 
-        prop =
-            atom "Proof.Prop"
-
-        proof =
-            atom "Proof.Proof"
-
-        steps =
-            atom "Proof.Steps"
+        ( prop, proof, steps ) =
+            ( atom "Proof.Prop", atom "Proof.Proof", atom "Proof.Steps" )
     in
     Dict.fromList
         [ ( "Basics.identity", arrow a a )
         , ( "Basics.always", fn [ a, b ] a )
         , ( "Basics.not", arrow bool bool )
-        , ( "Basics.negate", arrow int int )
+        , ( "Basics.negate", arrow number number )
         , ( "Basics.modBy", fn [ int, int ] int )
         , ( "Basics.compare", fn [ comparable, comparable ] (atom "Order") )
         , ( "Basics.min", fn [ comparable, comparable ] comparable )
         , ( "Basics.max", fn [ comparable, comparable ] comparable )
-        , ( "Basics.abs", arrow int int )
+        , ( "Basics.abs", arrow number number )
         , ( "Debug.todo", arrow str a )
         , ( "Tuple.pair", fn [ a, b ] (pair a b) )
         , ( "Tuple.first", arrow (pair a b) a )
@@ -303,6 +258,9 @@ publicBuiltins =
         , ( "String.contains", fn [ str, str ] bool )
         , ( "String.dropLeft", fn [ int, str ] str )
         , ( "String.startsWith", fn [ str, str ] bool )
+        , ( "String.all", fn [ arrow (atom "Char") bool, str ] bool )
+        , ( "Char.toCode", arrow (atom "Char") int )
+        , ( "Char.fromCode", arrow int (atom "Char") )
         , ( "Set.empty", set )
         , ( "Set.singleton", arrow a set )
         , ( "Set.member", fn [ a, set ] bool )
@@ -374,402 +332,383 @@ publicBuiltins =
         , ( "Proof.terminatesBy", fn [ a, int ] proof )
         ]
 
+type Usage
+    = Term
+    | Script
 
 type alias State =
-    { next : Int
+    { usage : Usage
+    , owner : String
+    , next : Int
+    , budget : Int
     , substitutions : Context
-    , constraints : List ( Requirement, Sort )
-    , current : Maybe ( String, Sort )
+    , restrictions : Dict String ( String, Requirement )
+    , constraints : List ( String, Requirement, Sort )
+    , pendingRows : List Sort
+    , rowDeps : Dict String (List Sort)
+    , current : Context
+    , numericGlobals : List Sort
     }
-
 
 type alias Checked =
     Result String State
 
-
 initial : State
 initial =
-    { next = 0, substitutions = Dict.empty, constraints = [], current = Nothing }
-
+    { usage = Term, owner = "", next = 0, budget = 524288, substitutions = Dict.empty, restrictions = Dict.empty, constraints = [], pendingRows = [], rowDeps = Dict.empty, current = Dict.empty, numericGlobals = [] }
 
 mapVariables : (String -> Sort) -> Sort -> Sort
-mapVariables f sort =
+mapVariables =
+    substitute Restricted
+
+substitute : (Requirement -> String -> Sort) -> (String -> Sort) -> Sort -> Sort
+substitute restrict f sort =
     case sort of
-        Generic x ->
-            f x
+        Generic x -> f x
 
         Restricted req x ->
             case f x of
-                Generic y ->
-                    Restricted req y
+                Generic y -> restrict req y
 
-                Rigid _ y ->
-                    Rigid (Just req) y
+                Rigid existing y ->
+                    -- fallback-ok: An unconstrained rigid variable inherits the outer requirement.
+                    Rigid (Just (Maybe.map (combine req) existing |> Maybe.withDefault req)) y
 
-                concrete ->
-                    concrete
+                concrete -> concrete
 
-        Rigid _ _ ->
-            sort
+        Rigid _ _ -> sort
 
-        Named name args ->
-            Named name (List.map (mapVariables f) args)
+        Named name args -> Named name (List.map (substitute restrict f) args)
 
         Fields row fields ->
             let
-                rename name =
-                    case f name of
-                        Generic var ->
-                            var
-
-                        Rigid _ var ->
-                            "!" ++ var
-
-                        _ ->
-                            name
+                mapped = List.map (Tuple.mapSecond (substitute restrict f)) fields
+                extend r =
+                    if String.startsWith "!" r then
+                        Fields (Just r) mapped
+                    else
+                        case f r of
+                            Generic name -> Fields (Just name) mapped
+                            Rigid Nothing name -> Fields (Just ("!" ++ name)) mapped
+                            Fields tail extra ->
+                                let combined = List.sortBy Tuple.first (mapped ++ extra)
+                                in if Elm.fieldNamesUnique combined then Fields tail combined else atom "$invalid.duplicate record field"
+                            -- fallback-ok: A nonrecord or constrained variable cannot provide an extension.
+                            _ -> atom "$invalid.record row argument"
             in
-            Fields (Maybe.map rename row) (List.map (\( k, v ) -> ( k, mapVariables f v )) fields)
-
+            -- fallback-ok: Closed records need no row substitution.
+            Maybe.map extend row |> Maybe.withDefault (Fields Nothing mapped)
 
 freshen : String -> Sort -> Sort
 freshen prefix =
     mapVariables (\x -> Generic (prefix ++ x))
 
-
 rigid : Sort -> Sort
 rigid =
     mapVariables (Rigid Nothing)
 
+freeze : Set String -> Sort -> Sort
+freeze names =
+    mapVariables (\x -> if Set.member x names then Rigid Nothing x else Generic x)
 
-substitute : Context -> Sort -> Sort
-substitute env =
-    mapVariables (\x -> Dict.get x env |> Maybe.withDefault (Generic x))
+{-| Charge occurrences, not unique variables. Traversing the substitution
+graph first bounds both the copied tree and the scheme freshened at each use.
+-}
+charge : Context -> Int -> Int -> Sort -> Int
+charge env depth left sort =
+    chargeList env depth left [ sort ]
 
+chargeList : Context -> Int -> Int -> List Sort -> Int
+chargeList env depth left items =
+    if depth <= 0 || left <= 0 then 0
+    else
+        case items of
+            [] -> left
+            sort :: rest ->
+                let after = chargeList env depth (left - 1) rest in
+                if after <= 0 then 0
+                else
+                    case sort of
+                        Named _ args -> chargeList env (depth - 1) after args
+                        Fields row fields ->
+                            let
+                                afterRow =
+                                    case row |> Maybe.andThen (\r -> Dict.get r env) of
+                                        Just (Restricted _ _) -> after
+                                        Just t -> chargeList env (depth - 1) after [ t ]
+                                        Nothing -> after
+                            in
+                            chargeList env (depth - 1) afterRow (List.map Tuple.second fields)
+                        Generic x ->
+                            case Dict.get x env of
+                                Just (Restricted _ _) -> after
+                                Just t -> chargeList env (depth - 1) after [ t ]
+                                Nothing -> after
+                        Restricted _ x ->
+                            case Dict.get x env of
+                                Just (Restricted _ _) -> after
+                                Just t -> chargeList env (depth - 1) after [ t ]
+                                Nothing -> after
+                        Rigid _ _ -> after
 
-resolve : Context -> Sort -> Sort
+resolve : Context -> Sort -> Result String Sort
 resolve env sort =
+    resolveWith Restricted env sort
+
+validResolved : Sort -> Bool
+validResolved sort =
+    case sort of
+        Named name args -> not (String.startsWith "$invalid." name) && List.all validResolved args
+
+        Fields _ fs -> Elm.fieldNamesUnique fs && List.all (Tuple.second >> validResolved) fs
+
+        -- fallback-ok: Variables carry no nested invalid record shape.
+        _ -> True
+
+resolveWith : (Requirement -> String -> Sort) -> Context -> Sort -> Result String Sort
+resolveWith restrict env sort =
     let
         variable x =
             case Dict.get x env of
-                Just (Restricted req y) ->
-                    Restricted req y
-
-                Just t ->
-                    resolve env t
-
-                Nothing ->
-                    sort
+                Just (Restricted req y) -> Restricted req y
+                Just t -> substitute restrict variable t
+                Nothing -> Generic x
     in
-    case sort of
-        Generic x ->
-            variable x
+    if charge env 512 65536 sort <= 0 then
+        Err "Expanded type exceeds budget"
+    else
+        let resolved = substitute restrict variable sort in
+        if validResolved resolved then Ok resolved
+        else Err "Invalid record row or duplicate record field"
 
-        Restricted _ x ->
-            variable x
-
-        Rigid _ _ ->
-            sort
-
-        Named name args ->
-            Named name (List.map (resolve env) args)
-
-        Fields row fields ->
-            let
-                current =
-                    List.map (\( k, v ) -> ( k, resolve env v )) fields
-            in
-            case row |> Maybe.andThen (\name -> Dict.get (rowKey name) env) of
-                Just extension ->
-                    case resolve env extension of
-                        Fields tail extra ->
-                            Fields tail (List.sortBy Tuple.first (current ++ extra))
-
-                        _ ->
-                            Fields row current
-
+resolveBounded : (Requirement -> String -> Sort) -> Context -> Dict String ( String, Requirement ) -> Int -> Sort -> Result String ( Sort, Int )
+resolveBounded restrict env restrictions budget sort =
+    let
+        variable x =
+            case Dict.get x env of
+                Just (Restricted req y) -> Restricted req y
+                Just t -> substitute restrict variable t
                 Nothing ->
-                    Fields row current
+                    case Dict.get x restrictions of
+                        Just ( _, req ) -> restrict req x
+                        Nothing -> Generic x
+        finishBudget nextBudget =
+            let resolved = substitute restrict variable sort in
+            if validResolved resolved then Ok ( resolved, nextBudget )
+            else Err "Invalid record row or duplicate record field"
+    in
+    if budget > 65536 then
+        let rem = charge env 512 65536 sort in
+        if rem <= 0 then Err "Expanded type exceeds budget" else finishBudget (budget - (65537 - rem))
+    else
+        let rem = charge env 512 budget sort in
+        if rem <= 0 then Err "Expanded type exceeds budget" else finishBudget (rem - 1)
 
+resolveAll : Context -> Context -> Result String Context
+resolveAll sorts sub =
+    Dict.foldl (\x t acc -> Result.map2 (Dict.insert x) (resolve sub t) acc) (Ok Dict.empty) sorts
 
-rowKey : String -> String
-rowKey name =
-    "row:" ++ name
+openRowVars : Sort -> List String
+openRowVars sort =
+    let
+        go s acc =
+            case s of
+                Fields (Just r) fs -> List.foldl (Tuple.second >> go) (if String.startsWith "!" r then acc else r :: acc) fs
+                Fields Nothing fs -> List.foldl (Tuple.second >> go) acc fs
+                Named _ args -> List.foldl go acc args
+                -- fallback-ok: Variable leaves contain no row extensions.
+                _ -> acc
+    in
+    go sort []
 
+bindVar : String -> Sort -> State -> State
+bindVar name t st =
+    let
+        constraints =
+            case Dict.get name st.restrictions of
+                Just ( owner, req ) -> ( owner, req, t ) :: st.constraints
+                Nothing -> st.constraints
+        pending =
+            -- fallback-ok: An unreferenced variable wakes no dependent record rows.
+            (if List.isEmpty (openRowVars t) then st.pendingRows else t :: st.pendingRows) ++ (Dict.get name st.rowDeps |> Maybe.withDefault [])
+    in
+    { st
+        | substitutions = Dict.insert name t st.substitutions
+        , restrictions = Dict.remove name st.restrictions
+        , constraints = constraints
+        , pendingRows = pending
+        , rowDeps = Dict.remove name st.rowDeps
+    }
 
+{-| Keep implicit extensions distinct from their associated field variables.
+-}
 rowVar : State -> String
 rowVar state =
-    "?" ++ String.fromInt state.next
-
-
-occurs : String -> Sort -> Bool
-occurs x sort =
-    case sort of
-        Generic name ->
-            name == x
-
-        Restricted _ name ->
-            name == x
-
-        Rigid _ _ ->
-            False
-
-        Named _ args ->
-            List.any (occurs x) args
-
-        Fields row fields ->
-            Just x == Maybe.map rowKey row || List.any (Tuple.second >> occurs x) fields
-
-
-eraseRequirements : Sort -> Sort
-eraseRequirements t =
-    case t of
-        Restricted _ name ->
-            Generic name
-
-        Named tag args ->
-            Named tag (List.map eraseRequirements args)
-
-        Fields row fields ->
-            Fields row (List.map (\( k, field ) -> ( k, eraseRequirements field )) fields)
-
-        _ ->
-            t
-
+    "?row:" ++ String.fromInt state.next
 
 constrain : Requirement -> Sort -> State -> State
 constrain req t state =
-    { state | constraints = ( req, t ) :: state.constraints }
+    { state | constraints = ( state.owner, req, t ) :: state.constraints }
 
+owned : String -> String -> String
+owned name reason =
+    if name == "" || String.startsWith (name ++ ":") reason then
+        reason
 
-requirements : Sort -> State -> State
-requirements sort state =
+    else
+        name ++ ": " ++ reason
+
+foldVariables : (String -> Maybe Requirement -> a -> a) -> Sort -> a -> a
+foldVariables add sort acc =
     case sort of
-        Restricted req name ->
-            constrain req (Generic name) state
+        Generic name -> add name Nothing acc
 
-        Named _ args ->
-            List.foldl requirements state args
+        Restricted req name -> add name (Just req) acc
 
-        Fields _ fields ->
-            List.foldl (Tuple.second >> requirements) state fields
+        Named _ args -> List.foldl (foldVariables add) acc args
 
-        _ ->
-            state
+        Fields row fields ->
+            -- fallback-ok: Closed and rigid rows bind no free row variable.
+            List.foldl (Tuple.second >> foldVariables add) (Maybe.map (\x -> if String.startsWith "!" x then acc else add x Nothing acc) row |> Maybe.withDefault acc) fields
 
+        Rigid _ _ -> acc
+
+variables : Sort -> Set String
+variables t =
+    foldVariables (\x _ -> Set.insert x) t Set.empty
 
 unify : Sort -> Sort -> State -> Checked
 unify left right input =
     let
-        state =
-            requirements left (requirements right input)
+        collect name bound state =
+            -- fallback-ok: A free variable has no additional constraint.
+            Maybe.map (\req -> constrain req (Generic name) state) bound |> Maybe.withDefault state
 
-        operand t =
-            case resolve state.substitutions t of
-                Restricted _ x ->
-                    Generic x
+        collected =
+            List.foldl (foldVariables collect) input [ left, right ]
+    in
+    -- Constraints live in the state, never on substitution edges.
+    resolveBounded (always Generic) collected.substitutions Dict.empty collected.budget left
+        |> Result.andThen
+            (\( a, b1 ) ->
+                resolveBounded (always Generic) collected.substitutions Dict.empty b1 right
+                    |> Result.andThen (\( b, b2 ) -> unifyResolved { collected | budget = b2 } ( a, b ))
+            )
 
-                resolved ->
-                    resolved
+unifyTails : Sort -> Sort -> Maybe String -> List ( String, Sort ) -> Maybe String -> List ( String, Sort ) -> State -> Checked
+unifyTails a b leftRow onlyLeft rightRow onlyRight state =
+    let
+        mismatch () = Err ("Type mismatch, expected " ++ describe a ++ " but found " ++ describe b)
+        extend name tail extra st =
+            resolveBounded Restricted st.substitutions Dict.empty st.budget (Fields tail extra)
+                |> Result.andThen
+                    (\( extension, b2 ) ->
+                        if String.startsWith "!" name || Set.member name (variables extension) then Err "Incompatible or infinite record row"
+                        else Ok (bindVar name extension { st | budget = b2 })
+                    )
+        closed name missing extra = if List.isEmpty missing then extend name Nothing extra state else mismatch ()
+    in
+    if leftRow == rightRow && List.isEmpty onlyLeft && List.isEmpty onlyRight then Ok state
+    else if leftRow == rightRow then mismatch ()
+    else
+        case ( leftRow, rightRow ) of
+            ( Just l, Just r ) ->
+                if List.isEmpty onlyLeft && not (String.startsWith "!" l) then extend l rightRow onlyRight state
+                else if List.isEmpty onlyRight then extend r leftRow onlyLeft state
+                else extend l (Just (rowVar state)) onlyRight (next state) |> Result.andThen (extend r (Just (rowVar state)) onlyLeft)
+            ( Just l, Nothing ) -> closed l onlyLeft onlyRight
+            ( Nothing, Just r ) -> closed r onlyRight onlyLeft
+            ( Nothing, Nothing ) -> mismatch ()
 
-        a =
-            operand left
-
-        b =
-            operand right
-
-        mismatch () =
-            Err ("Type mismatch, expected " ++ describe a ++ " but found " ++ describe b)
-
-        bind name t =
-            if occurs name t then
-                Err "Infinite type in expression"
-
-            else
-                Ok { state | substitutions = Dict.insert name (eraseRequirements t) state.substitutions }
-
+unifyResolved : State -> ( Sort, Sort ) -> Checked
+unifyResolved state ( a, b ) =
+    let
+        mismatch () = Err ("Type mismatch, expected " ++ describe a ++ " but found " ++ describe b)
+        rigidRow row var = if row == "!" ++ var then Ok state else mismatch ()
+        bind name t = if Set.member name (variables t) then Err "Infinite type in expression" else Ok (bindVar name t state)
         rows leftRow xs rightRow ys =
             let
-                first =
-                    Dict.fromList xs
-
-                second =
-                    Dict.fromList ys
-
-                onlyLeft =
-                    List.filter (\( k, _ ) -> not (Dict.member k second)) xs
-
-                onlyRight =
-                    List.filter (\( k, _ ) -> not (Dict.member k first)) ys
-
-                extend name tail extra st =
-                    let
-                        extension =
-                            resolve st.substitutions (Fields tail extra)
-                    in
-                    if String.startsWith "!" name || occurs (rowKey name) extension then
-                        Err "Incompatible or infinite record row"
-
-                    else
-                        Ok { st | substitutions = Dict.insert (rowKey name) extension st.substitutions }
-
-                tails st =
-                    case ( leftRow, rightRow ) of
-                        ( Nothing, Nothing ) ->
-                            if List.isEmpty onlyLeft && List.isEmpty onlyRight then
-                                Ok st
-
-                            else
-                                mismatch ()
-
-                        ( Just l, Nothing ) ->
-                            if List.isEmpty onlyLeft then
-                                extend l Nothing onlyRight st
-
-                            else
-                                mismatch ()
-
-                        ( Nothing, Just r ) ->
-                            if List.isEmpty onlyRight then
-                                extend r Nothing onlyLeft st
-
-                            else
-                                mismatch ()
-
-                        ( Just l, Just r ) ->
-                            if l == r then
-                                if List.isEmpty onlyLeft && List.isEmpty onlyRight then
-                                    Ok st
-
-                                else
-                                    mismatch ()
-
-                            else if List.isEmpty onlyLeft && not (String.startsWith "!" l) then
-                                extend l (Just r) onlyRight st
-
-                            else if List.isEmpty onlyRight then
-                                extend r (Just l) onlyLeft st
-
-                            else
-                                extend l (Just (rowVar st)) onlyRight (next st)
-                                    |> Result.andThen (extend r (Just (rowVar st)) onlyLeft)
-
+                ( first, second ) = ( Dict.fromList xs, Dict.fromList ys )
+                onlyLeft = List.filter (\( k, _ ) -> not (Dict.member k second)) xs
+                onlyRight = List.filter (\( k, _ ) -> not (Dict.member k first)) ys
                 common key value acc =
                     case Dict.get key second of
-                        Just other ->
-                            acc |> Result.andThen (unify value other)
-
-                        Nothing ->
-                            acc
+                        Just other -> acc |> Result.andThen (unify value other)
+                        Nothing -> acc
             in
-            if not (Elm.fieldNamesUnique xs && Elm.fieldNamesUnique ys) then
-                Err "Duplicate record field"
-
-            else
-                Dict.foldl common (tails state) first
+            if Dict.size first /= List.length xs || Dict.size second /= List.length ys then Err "Duplicate record field"
+            else Dict.foldl common (unifyTails a b leftRow onlyLeft rightRow onlyRight state) first
     in
-    if a == b then
-        Ok state
-
-    else
-        case ( a, b ) of
-            ( Generic x, t ) ->
-                bind x t
-
-            ( t, Generic x ) ->
-                bind x t
-
-            ( Named x xs, Named y ys ) ->
-                if x == y && List.length xs == List.length ys then
-                    List.foldl (\( u, v ) res -> res |> Result.andThen (unify u v)) (Ok state) (List.map2 Tuple.pair xs ys)
-
-                else
-                    mismatch ()
-
-            ( Fields oa xs, Fields ob ys ) ->
-                rows oa xs ob ys
-
-            _ ->
-                mismatch ()
-
-
-compatible : Sort -> Sort -> Bool
-compatible a b =
-    case unify (freshen "a:" a) (freshen "b:" b) initial of
-        Ok _ ->
-            True
-
-        Err _ ->
-            False
-
+    case ( a, b ) of
+        ( Generic x, Generic y ) -> if x == y then Ok state else bind x b
+        ( Generic x, t ) -> bind x t
+        ( t, Generic x ) -> bind x t
+        ( Rigid r1 x, Rigid r2 y ) -> if r1 == r2 && x == y then Ok state else mismatch ()
+        ( Fields (Just row) [], Rigid Nothing var ) -> rigidRow row var
+        ( Rigid Nothing var, Fields (Just row) [] ) -> rigidRow row var
+        ( Named x [], Named y [] ) -> if x == y then Ok state else mismatch ()
+        ( Named x xs, Named y ys ) ->
+            if x == y && List.length xs == List.length ys then
+                List.foldl (\( u, v ) res -> res |> Result.andThen (unify u v)) (Ok state) (List.map2 Tuple.pair xs ys)
+            else mismatch ()
+        ( Fields oa xs, Fields ob ys ) -> rows oa xs ob ys
+        -- fallback-ok: Unmatched type shapes cannot unify.
+        _ -> mismatch ()
 
 fresh : State -> Sort
 fresh state =
     Generic ("?" ++ String.fromInt state.next)
 
-
 next : State -> State
 next state =
     { state | next = state.next + 1 }
-
 
 instantiate : State -> Sort -> Sort
 instantiate state =
     freshen ("?" ++ String.fromInt state.next ++ ":")
 
-
-lookup : Context -> Context -> String -> Sort -> State -> Checked
-lookup table builtin name expected state =
+schemeFor : Context -> Context -> String -> Maybe Sort
+schemeFor table core name =
     case Dict.get name table of
+        Just t -> Just t
+
+        Nothing -> Dict.get name core
+
+lookup : Context -> String -> Sort -> State -> Checked
+lookup table name expected state =
+    case schemeFor table builtins name of
         Just t ->
-            unify expected (instantiate state t) (next state)
+            if state.usage == Term && Dict.member name builtins && result t == atom "Proof.Proof" then
+                Err (name ++ " outside a supported proof declaration")
 
-        Nothing ->
-            case Dict.get name builtin of
-                Just t ->
-                    unify expected (instantiate state t) (next state)
+            else
+                let
+                    recorded =
+                        if hasNumeric t then
+                            { state | numericGlobals = expected :: state.numericGlobals }
 
-                Nothing ->
-                    Err ("Unresolved identifier " ++ name)
+                        else
+                            state
+                in
+                unify expected (instantiate recorded t) (next recorded)
 
+        Nothing -> Err ("Unresolved identifier " ++ name)
 
 ctorScheme : Program -> String -> Maybe Sort
-ctorScheme prog name =
-    case Dict.get name prog.constructors of
-        Just t ->
-            Just t
+ctorScheme prog =
+    schemeFor prog.constructors constructors
 
-        Nothing ->
-            Dict.get name constructors
-
-
-{-| Induction uses the same complete constructor family and schemes as
-term typing. Reject missing, duplicated or mislabelled cases even for a
-program built directly via the Elm API.
--}
 inductionConstructors : Program -> String -> Maybe (List Elm.CtorDecl)
 inductionConstructors prog name =
     let
-        collect tag scheme acc =
-            if typeName (result scheme) == name then
-                Dict.insert tag (List.length (arguments scheme)) acc
-
-            else
-                acc
-
-        actual =
-            Dict.foldl collect (Dict.foldl collect Dict.empty constructors) prog.constructors
-    in
-    case Dict.get name prog.types of
-        Just decl ->
-            if decl.name == name && not (Dict.isEmpty actual) && Dict.size actual == List.length decl.ctors && Dict.fromList (List.map (\c -> ( c.name, c.arity )) decl.ctors) == actual then
+        checked decl =
+            if List.all (\ctor -> ctorScheme prog ctor.name /= Nothing) decl.ctors then
                 Just decl.ctors
 
             else
                 Nothing
-
-        Nothing ->
-            Nothing
-
+    in
+    Dict.get name prog.types |> Maybe.andThen checked
 
 {-| Pattern typing uses the same constructor scheme as expression typing.
 The irrefutable names it introduces are fresh within the arm.
@@ -788,14 +727,11 @@ patternContext prog pat expected vars state =
             unify expected t state |> Result.map (Tuple.pair vars)
     in
     case pat of
-        PWild ->
-            Ok ( vars, state )
+        PWild -> Ok ( vars, state )
 
-        PVar name ->
-            bind name vars state
+        PVar name -> bind name vars state
 
-        PBool _ ->
-            literal bool
+        PBool _ -> literal bool
 
         PInt n ->
             if Elm.isSafeInt n then
@@ -804,17 +740,15 @@ patternContext prog pat expected vars state =
             else
                 Err "Integer pattern outside the exact range"
 
-        PString _ ->
-            literal (atom "String")
+        PString s ->
+            if Elm.validString s then literal (atom "String") else Err "Invalid Unicode scalar"
 
-        PChar _ ->
-            literal (atom "Char")
+        PChar c ->
+            if Elm.validScalar c then literal (atom "Char") else Err "Invalid Unicode scalar"
 
-        PUnit ->
-            literal (atom "Unit")
+        PUnit -> literal (atom "Unit")
 
-        PAs inner x ->
-            patternContext prog inner expected vars state |> Result.andThen (\( more, st ) -> bind x more st)
+        PAs inner x -> patternContext prog inner expected vars state |> Result.andThen (\( more, st ) -> bind x more st)
 
         PRecord fields ->
             if not (Elm.fieldNamesUnique fields) then
@@ -836,7 +770,11 @@ patternContext prog pat expected vars state =
         PCtor name ps ->
             case ctorScheme prog name of
                 Nothing ->
-                    Err ("Unknown pattern constructor " ++ name)
+                    if List.member name [ "True", "False" ] then
+                        Err ("Pattern arity mismatch for " ++ name)
+
+                    else
+                        Err ("Unknown pattern constructor " ++ name)
 
                 Just scheme ->
                     let
@@ -851,203 +789,72 @@ patternContext prog pat expected vars state =
 
                     else
                         List.foldl
-                            (\( p, t ) acc ->
-                                acc |> Result.andThen (\( env, st ) -> patternContext prog p t env st)
+                            (\( p, t ) acc -> acc |> Result.andThen (\( env, st ) -> patternContext prog p t env st)
                             )
                             (unify expected (result sort) (next state) |> Result.map (Tuple.pair vars))
                             (List.map2 Tuple.pair ps fields)
 
-
-{-| Decide coverage on the typed pattern matrix. Selecting a constructor
-specializes every row, including default rows, and retains all other
-columns. This handles nested constructors and ordered overlaps. Infinite
-literal domains always need a default.
--}
-withoutAlias : Pattern -> Pattern
-withoutAlias pattern =
-    case pattern of
-        PAs inner _ ->
-            withoutAlias inner
-
-        _ ->
-            pattern
-
-
-irrefutable : Pattern -> Bool
-irrefutable pattern =
-    case withoutAlias pattern of
-        PWild ->
-            True
-
-        PVar _ ->
-            True
-
-        PUnit ->
-            True
-
-        PRecord _ ->
-            True
-
-        _ ->
-            False
-
-
-covered : Program -> List (List Pattern) -> Bool
-covered prog rows =
+checkPatterns : Program -> List Pattern -> State -> Checked
+checkPatterns prog patterns checked =
     let
-        default row =
-            case row of
-                p :: rest ->
-                    if irrefutable p then
-                        Just rest
+        family tag =
+            if List.member tag [ "$Set", "$Dict", "$Array" ] then
+                Just [ { name = tag, arity = 1 } ]
 
-                    else
-                        Nothing
+            else if List.member tag [ "True", "False" ] then
+                Dict.get "Bool" prog.types |> Maybe.map .ctors
 
-                [] ->
-                    Nothing
-
-        first row =
-            case row of
-                p :: _ ->
-                    if irrefutable p then
-                        Nothing
-
-                    else
-                        Just (withoutAlias p)
-
-                [] ->
-                    Nothing
-
-        specializeRow ctor row =
-            case row of
-                p :: rest ->
-                    case withoutAlias p of
-                        PCtor tag args ->
-                            if tag == ctor.name then
-                                Just (args ++ rest)
-
-                            else
-                                Nothing
-
-                        PBool b ->
-                            if
-                                (if b then
-                                    "True"
-
-                                 else
-                                    "False"
-                                )
-                                    == ctor.name
-                            then
-                                Just rest
-
-                            else
-                                Nothing
-
-                        _ ->
-                            if irrefutable p then
-                                Just (List.repeat ctor.arity PWild ++ rest)
-
-                            else
-                                Nothing
-
-                [] ->
-                    Nothing
-
-        complete name =
-            case Dict.get name prog.types of
-                Just decl ->
-                    List.all (\ctor -> covered prog (List.filterMap (specializeRow ctor) rows)) decl.ctors
-
-                Nothing ->
-                    False
+            else
+                ctorScheme prog tag |> Maybe.andThen (\scheme -> Dict.get (typeName (result scheme)) prog.types) |> Maybe.map .ctors
     in
-    if List.isEmpty rows then
-        False
-
-    else if List.any (List.all irrefutable) rows || covered prog (List.filterMap default rows) then
-        True
-
-    else
-        case List.filterMap first rows |> List.head of
-            Just (PBool _) ->
-                complete "Bool"
-
-            Just (PCtor tag _) ->
-                case ctorScheme prog tag of
-                    Just scheme ->
-                        if List.member tag [ "$Set", "$Dict", "$Array" ] then
-                            covered prog (List.filterMap (specializeRow { name = tag, arity = 1 }) rows)
-
-                        else
-                            complete (typeName (result scheme))
-
-                    Nothing ->
-                        False
-
-            _ ->
-                False
-
+    Coverage.check family patterns |> Result.map (always checked)
 
 type alias Scheme =
-    { sort : Sort, quantified : Set String }
-
+    { sort : Sort, quantified : Set String, unquantified : Set String }
 
 type alias Scope =
     Dict String Scheme
 
-
-fixedScheme : Sort -> Scheme
-fixedScheme t =
-    Scheme t Set.empty
-
-
 monomorphic : Context -> Scope
 monomorphic =
-    Dict.map (\_ -> fixedScheme)
-
-
-variables : Sort -> Set String
-variables t =
-    case t of
-        Generic name ->
-            Set.singleton name
-
-        Restricted _ name ->
-            Set.singleton name
-
-        Rigid _ _ ->
-            Set.empty
-
-        Named _ args ->
-            List.foldl (variables >> Set.union) Set.empty args
-
-        Fields row fields ->
-            List.foldl (Tuple.second >> variables >> Set.union) (Maybe.map Set.singleton row |> Maybe.withDefault Set.empty) fields
-
+    Dict.map (\_ t -> Scheme t Set.empty (variables t))
 
 {-| Only a let definition generalizes. Variables shared with an enclosing
 binding or with the monomorphic recursive declaration remain fixed.
 -}
-generalize : Program -> Scope -> Sort -> State -> Result String Scheme
+generalize : Program -> Scope -> Sort -> State -> Result String ( State, Scheme )
 generalize prog locals sort state =
-    let
-        close sub =
-            let
-                free _ scheme acc =
-                    Set.union acc (Set.diff (variables (resolve sub scheme.sort)) scheme.quantified)
+    finishStep prog state
+        |> Result.andThen
+            (\st ->
+                let
+                    allFree =
+                        Dict.foldl (\_ scheme -> Set.union scheme.unquantified)
+                            (Dict.foldl (\_ t -> Set.union (variables t)) Set.empty st.current)
+                            locals
 
-                recursive =
-                    state.current |> Maybe.map (Tuple.second >> resolve sub >> variables) |> Maybe.withDefault Set.empty
-
-                resolved =
-                    resolve sub sort
-            in
-            Scheme resolved (Set.diff (variables resolved) (Dict.foldl free recursive locals))
-    in
-    finish prog state |> Result.map close
-
+                    resolveFree name acc =
+                        acc
+                            |> Result.andThen
+                                (\( fixed, b ) ->
+                                    resolveBounded Restricted st.substitutions st.restrictions b (Generic name)
+                                        |> Result.map (\( resolved, b2 ) -> ( Set.union fixed (variables resolved), b2 ))
+                                )
+                in
+                resolveBounded Restricted st.substitutions st.restrictions st.budget sort
+                    |> Result.andThen
+                        (\( resolved, b1 ) ->
+                            Set.foldl resolveFree (Ok ( Set.empty, b1 )) allFree
+                                |> Result.map
+                                    (\( fixed, b2 ) ->
+                                        let
+                                            vars = variables resolved
+                                            quantified = Set.diff vars fixed
+                                        in
+                                        ( { st | budget = b2 }, Scheme resolved quantified (Set.intersect vars fixed) )
+                                    )
+                        )
+            )
 
 expression : Program -> Scope -> Expr -> Sort -> State -> Checked
 expression prog locals expr expected state =
@@ -1056,7 +863,7 @@ expression prog locals expr expected state =
             expression prog locals
 
         shadows x =
-            state.current /= Nothing && not (String.startsWith "$" x) && Dict.member x locals
+            not (Dict.isEmpty state.current) && not (String.startsWith "$" x) && Dict.member x locals
 
         one =
             fresh state
@@ -1079,47 +886,47 @@ expression prog locals expr expected state =
 
         record row fs =
             let
-                fields =
-                    List.indexedMap (\i ( k, _ ) -> ( k, Generic ("?" ++ String.fromInt (state.next + i)) )) fs
+                ( revFields, nextState ) =
+                    List.foldl (\( k, _ ) ( acc, cur ) -> ( ( k, fresh cur ) :: acc, next cur )) ( [], st ) fs
+                fields = List.reverse revFields
             in
             if not (Elm.fieldNamesUnique fs) then
                 Err "Duplicate record field"
 
             else
-                unify expected (Fields row (List.sortBy Tuple.first fields)) { state | next = state.next + List.length fields + 1 }
+                unify expected (Fields row (List.sortBy Tuple.first fields)) nextState
                     |> checkArgs (List.map Tuple.second fs) (List.map Tuple.second fields)
     in
     case expr of
         EInt n ->
             if Elm.isSafeInt n then
-                literal int
+                Ok (constrain Numeric expected state)
 
             else
                 Err "Integer outside the exact range"
 
-        EBool _ ->
-            literal bool
+        EWide _ ->
+            if Elm.isTotalExpr prog expr then
+                literal int
 
-        EUnit ->
-            literal (atom "Unit")
+            else
+                Err "Invalid native integer"
 
-        EChar _ ->
-            literal (atom "Char")
+        EBool _ -> literal bool
 
-        EString _ ->
-            literal (atom "String")
+        EUnit -> literal (atom "Unit")
+
+        EChar c ->
+            if Elm.validScalar c then literal (atom "Char") else Err "Invalid Unicode scalar"
+
+        EString s ->
+            if Elm.validString s then literal (atom "String") else Err "Invalid Unicode scalar"
 
         EGlobal name ->
-            case state.current of
-                Just ( owner, self ) ->
-                    if name == owner then
-                        literal self
+            case Dict.get name state.current of
+                Just self -> literal self
 
-                    else
-                        lookup prog.signatures builtins name expected state
-
-                Nothing ->
-                    lookup prog.signatures builtins name expected state
+                Nothing -> lookup prog.signatures name expected state
 
         EVar x ->
             case Dict.get x locals of
@@ -1141,8 +948,7 @@ expression prog locals expr expected state =
                     else
                         unify expected (mapVariables instance scheme.sort) st
 
-                Nothing ->
-                    Err ("Unbound variable " ++ x)
+                Nothing -> Err ("Unbound variable " ++ x)
 
         ECtor "::" [ _, _ ] ->
             let
@@ -1157,8 +963,7 @@ expression prog locals expr expected state =
 
         ECtor name args ->
             case ctorScheme prog name of
-                Nothing ->
-                    Err ("Unknown constructor " ++ name)
+                Nothing -> Err ("Unknown constructor " ++ name)
 
                 Just scheme ->
                     let
@@ -1168,14 +973,11 @@ expression prog locals expr expected state =
                     unify expected (result sort) st
                         |> checkArgs args (arguments sort)
 
-        ERecord fields ->
-            record Nothing fields
+        ERecord fields -> record Nothing fields
 
-        EAccess base field ->
-            go base (Fields (Just (rowVar state)) [ ( field, expected ) ]) st
+        EAccess base field -> go base (Fields (Just (rowVar state)) [ ( field, expected ) ]) st
 
-        EUpdate base fields ->
-            record (Just (rowVar state)) fields |> Result.andThen (go base expected)
+        EUpdate base fields -> record (Just (rowVar state)) fields |> Result.andThen (go base expected)
 
         ELam x body ->
             if shadows x then
@@ -1183,20 +985,18 @@ expression prog locals expr expected state =
 
             else if Elm.variable x then
                 unify expected (arrow one two) (next st)
-                    |> Result.andThen (expression prog (Dict.insert x (fixedScheme one) locals) body two)
+                    |> Result.andThen (expression prog (Dict.insert x (Scheme one Set.empty (variables one)) locals) body two)
 
             else
                 Err ("Invalid lambda binder " ++ x)
 
-        EApp f arg ->
-            go f (arrow one expected) st |> Result.andThen (go arg one)
+        EApp f arg -> go f (arrow one expected) st |> Result.andThen (go arg one)
 
         ELet x signature rhs body ->
             let
                 ascribe checked =
                     case signature of
-                        Nothing ->
-                            Ok checked
+                        Nothing -> Ok checked
 
                         Just declared ->
                             if validate prog declared then
@@ -1217,11 +1017,9 @@ expression prog locals expr expected state =
 
                         valid =
                             case signature of
-                                Nothing ->
-                                    True
+                                Nothing -> True
 
-                                Just declared ->
-                                    generalEnough prog (mapVariables protect scheme.sort) declared
+                                Just declared -> generalEnough prog (mapVariables protect scheme.sort) declared
                     in
                     if valid then
                         expression prog (Dict.insert x scheme locals) body expected checked
@@ -1235,13 +1033,17 @@ expression prog locals expr expected state =
             else if Elm.variable x then
                 go rhs one st
                     |> Result.andThen ascribe
-                    |> Result.andThen (\checked -> generalize prog locals one checked |> Result.andThen (define checked))
+                    |> Result.andThen
+                        (\checked ->
+                            generalize prog locals one checked
+                                |> Result.mapError (\reason -> "Local signature for " ++ x ++ ": " ++ reason)
+                                |> Result.andThen (\( nextState, scheme ) -> define nextState scheme)
+                        )
 
             else
                 Err ("Invalid let binder " ++ x)
 
-        EIf c t f ->
-            go c bool state |> Result.andThen (go t expected) |> Result.andThen (go f expected)
+        EIf c t f -> go c bool state |> Result.andThen (go t expected) |> Result.andThen (go f expected)
 
         ECase scrut arms ->
             let
@@ -1262,126 +1064,132 @@ expression prog locals expr expected state =
 
             else
                 List.foldl arm (go scrut one st) arms
-                    |> Result.andThen
-                        (\checked ->
-                            if covered prog (List.map (\( pat, _ ) -> [ pat ]) arms) then
-                                Ok checked
-
-                            else
-                                Err "Non-exhaustive case expression or destructuring pattern"
-                        )
+                    |> Result.andThen (checkPatterns prog (List.map Tuple.first arms))
 
         EPrim op args ->
             let
                 prim input output arity start =
                     checkArgs args (List.repeat arity input) (unify expected output start)
             in
-            case op of
-                PNot ->
-                    prim bool bool 1 state
+            if List.member op [ PAdd, PSub, PMul ] then
+                prim expected expected 2 (constrain Numeric expected state)
 
-                PAnd ->
-                    prim bool bool 2 state
+            else if List.member op [ PLt, PLe, PGt, PGe ] then
+                prim one bool 2 (constrain Ordered one st)
 
-                POr ->
-                    prim bool bool 2 state
+            else if List.member op [ PEq, PNeq ] then
+                prim one bool 2 (constrain Equality one st)
 
-                PNeg ->
-                    prim int int 1 state
+            else if List.member op [ PAnd, POr ] then
+                prim bool bool 2 state
 
-                PStrLen ->
-                    prim (atom "String") int 1 state
+            else if List.member op [ PModBy, PIntDiv ] then
+                prim int int 2 state
 
-                PAppend ->
-                    prim one one 2 (constrain Appendable one st)
+            else
+                case op of
+                    PNot -> prim bool bool 1 state
 
-                PEq ->
-                    prim one bool 2 (constrain Equality one st)
+                    PNeg -> prim expected expected 1 (constrain Numeric expected state)
 
-                PNeq ->
-                    prim one bool 2 (constrain Equality one st)
+                    PStrLen -> prim (atom "String") int 1 state
 
-                _ ->
-                    if List.member op [ PLt, PLe, PGt, PGe ] then
-                        prim one bool 2 (constrain Ordered one st)
+                    PAppend -> prim one one 2 (constrain Appendable one st)
 
-                    else
-                        prim int int 2 state
+                    -- fallback-ok: Unsupported primitives have no inferred type.
+                    _ -> Err "Unsupported primitive"
 
-
-isComparable : Sort -> Bool
-isComparable t =
-    case t of
-        Generic _ ->
-            True
-
-        Restricted _ _ ->
-            True
-
-        Rigid bound _ ->
-            List.member bound [ Just Ordered, Just OrderedAppend ]
-
-        Named name [] ->
-            List.member name [ "Int", "Char", "String" ]
-
-        Named name args ->
-            List.member name [ "List", "Pair", "Triple" ] && List.all isComparable args
-
-        Fields _ _ ->
-            False
-
-
-allowsEquality : Program -> Sort -> Bool
-allowsEquality prog sort =
+{-| Every application must check its arguments. The constructor schemes
+are shared by the whole family and need only one visit, including cycles.
+-}
+supportsComparison : Program -> Bool -> Bool -> Sort -> Bool
+supportsComparison prog ordered lawful sort =
     let
-        go seen t =
-            case t of
-                Generic _ ->
-                    True
+        instantiateCtor args scheme =
+            case result scheme of
+                Named _ params ->
+                    let
+                        mapping = List.map2 (\p a -> ( describe p, a )) params args |> Dict.fromList
+                    in
+                    -- fallback-ok: Unmapped variables stay intact.
+                    List.map (mapVariables (\x -> Dict.get x mapping |> Maybe.withDefault (Generic x))) (arguments scheme)
+                -- fallback-ok: Malformed constructor schemes keep their uninstantiated arguments.
+                _ -> arguments scheme
 
-                Restricted _ _ ->
-                    True
+        members name args =
+            -- fallback-ok: Builtin types are represented by their arguments.
+            Dict.get name prog.types |> Maybe.map .ctors |> Maybe.withDefault [] |> List.filterMap (\ctor -> ctorScheme prog ctor.name) |> List.concatMap (instantiateCtor args)
 
-                Rigid bound _ ->
-                    List.member bound [ Just Ordered, Just Equality, Just OrderedAppend, Just EqualityAppend ]
-
-                Named "->" _ ->
-                    False
-
-                Fields row fs ->
-                    row == Nothing && List.all (Tuple.second >> go seen) fs
-
-                Named name args ->
-                    List.all (go seen) args
-                        && (Set.member name seen
-                                || (case Dict.get name prog.types of
-                                        Nothing ->
-                                            True
-
-                                        Just decl ->
-                                            List.all
-                                                (\ctor ->
-                                                    case ctorScheme prog ctor.name of
-                                                        Nothing ->
-                                                            True
-
-                                                        Just scheme ->
-                                                            List.all (go (Set.insert name seen)) (arguments scheme)
-                                                )
-                                                decl.ctors
-                                   )
-                           )
+        go seen pending =
+            case pending of
+                [] -> True
+                (Rigid bound _) :: rest ->
+                    let
+                        isLawful = Maybe.map (\b -> sourceBound b /= b) bound == Just True
+                        src = Maybe.map sourceBound bound
+                    in
+                    if (not lawful || isLawful) && (List.member src [ Just Numeric, Just Ordered, Just OrderedAppend ] || (not ordered && List.member src [ Just Equality, Just EqualityAppend ])) then
+                        go seen rest
+                    else
+                        False
+                (Named "->" _) :: _ -> False
+                (Fields row fs) :: rest ->
+                    if not ordered && row == Nothing then
+                        go seen (List.map Tuple.second fs ++ rest)
+                    else
+                        False
+                (Named name args) :: rest ->
+                    if String.startsWith "$invalid." name || (ordered && not (List.member name [ "Int", "Char", "String", "List", "Pair", "Triple" ])) then
+                        False
+                    else if ordered || Set.member name seen then
+                        go seen (args ++ rest)
+                    else
+                        go (Set.insert name seen) (args ++ members name args ++ rest)
+                -- fallback-ok: Constraints on free variables are propagated by finish.
+                _ :: rest -> go seen rest
     in
-    go Set.empty sort
+    go Set.empty [ sort ]
 
+{-| A source constraint describes a legal operation. A kernel law may
+additionally require a domain excluding unordered or non-finite values.
+Keep that obligation until instantiation, including under type constructors.
+-}
+sourceBound : Requirement -> Requirement
+sourceBound req =
+    case req of
+        Lawful bound -> bound
+
+        -- fallback-ok: Source requirements already describe the operation.
+        _ -> req
 
 combine : Requirement -> Requirement -> Requirement
-combine a b =
+combine first second =
+    let
+        a =
+            sourceBound first
+
+        b =
+            sourceBound second
+
+        bound =
+            intersect a b
+    in
+    if first == a && second == b then
+        bound
+
+    else
+        Lawful bound
+
+intersect : Requirement -> Requirement -> Requirement
+intersect a b =
     let
         has options =
             List.member a options || List.member b options
     in
-    if has [ Appendable, OrderedAppend, EqualityAppend ] then
+    if has [ Numeric ] then
+        Numeric
+
+    else if has [ Appendable, OrderedAppend, EqualityAppend ] then
         if has [ Ordered, OrderedAppend ] then
             OrderedAppend
 
@@ -1397,348 +1205,541 @@ combine a b =
     else
         Equality
 
+finishStep : Program -> State -> Result String State
+finishStep prog state =
+    let
+        remember owner name req restrictions =
+            case Dict.get name restrictions of
+                Just ( existingOwner, existing ) -> Dict.insert name ( existingOwner, combine req existing ) restrictions
+                Nothing -> Dict.insert name ( owner, req ) restrictions
+
+        propagate owner req =
+            -- fallback-ok: Unconstrained leaves inherit only the enclosing requirement.
+            foldVariables (\name bound -> remember owner name (Maybe.map (combine req) bound |> Maybe.withDefault req))
+
+        requiresAppend req = List.member req [ Appendable, OrderedAppend, EqualityAppend ]
+
+        boundOf t =
+            case t of
+                Rigid bound _ -> bound
+                -- fallback-ok: Concrete types have no variable bound.
+                _ -> Nothing
+
+        compareType owner lawful bound message t restrictions =
+            if supportsComparison prog (bound == Ordered) lawful t then
+                Ok (propagate owner (if lawful then Lawful bound else bound) t restrictions)
+            else Err message
+
+        apply owner requested t restrictions =
+            let
+                req = sourceBound requested
+                lawful = req /= requested
+            in
+            case t of
+                Generic name -> Ok (remember owner name requested restrictions)
+                Restricted existing name ->
+                    let pair = [ sourceBound existing, req ] in
+                    if List.member Numeric pair && List.any requiresAppend pair then Err "Numbers cannot be appended"
+                    else Ok (remember owner name (combine existing requested) restrictions)
+                -- fallback-ok: Concrete types must satisfy every requested constraint.
+                _ ->
+                    if req == Numeric && t /= int && not (boundOf t == Just (Lawful Numeric) || (not lawful && boundOf t == Just Numeric)) then
+                        Err ("Type mismatch, expected a number but found " ++ describe t)
+                    else if requiresAppend req && not (List.member (typeName t) [ "String", "List" ] || Maybe.map (sourceBound >> requiresAppend) (boundOf t) == Just True) then
+                        Err "Only strings and lists can be appended"
+                    else if List.member req [ Ordered, OrderedAppend ] then
+                        compareType owner lawful Ordered "Invalid ordering on a non-comparable type" t restrictions
+                    else if List.member req [ Equality, EqualityAppend ] then
+                        compareType owner lawful Equality "Elm equality is undefined for functions or unconstrained values" t restrictions
+                    else Ok restrictions
+
+        checkOne ( owner, req, t ) acc =
+            acc
+                |> Result.andThen
+                    (\st ->
+                        resolveBounded Restricted st.substitutions st.restrictions st.budget t
+                            |> Result.andThen
+                                (\( v, b2 ) ->
+                                    apply owner req v st.restrictions
+                                        |> Result.map
+                                            (\r ->
+                                                let
+                                                    newlyRestricted k depRows rows =
+                                                        if Dict.member k r && not (Dict.member k st.restrictions) then depRows ++ rows else rows
+                                                in
+                                                { st | restrictions = r, budget = b2, pendingRows = if Dict.isEmpty st.rowDeps then st.pendingRows else Dict.foldl newlyRestricted st.pendingRows st.rowDeps }
+                                            )
+                                )
+                            |> Result.mapError (owned owner)
+                    )
+
+        -- fallback-ok: First dependent record starts the list for an open row variable.
+        registerRow resolved r deps = Dict.insert r (resolved :: (Dict.get r deps |> Maybe.withDefault [])) deps
+
+        checkRow t acc =
+            acc
+                |> Result.andThen
+                    (\st ->
+                        resolveBounded Restricted st.substitutions st.restrictions st.budget t
+                            |> Result.map (\( resolved, b2 ) -> { st | budget = b2, rowDeps = List.foldl (registerRow resolved) st.rowDeps (openRowVars resolved) })
+                    )
+
+        drained = { state | constraints = [], pendingRows = [] }
+    in
+    finishConstraints checkOne state.constraints (Ok drained)
+        |> Result.andThen (\st -> List.foldl checkRow (Ok { st | pendingRows = [] }) (state.pendingRows ++ st.pendingRows))
+
+finishConstraints : (a -> Result String State -> Result String State) -> List a -> Result String State -> Result String State
+finishConstraints step xs acc =
+    List.foldl step acc xs
 
 finish : Program -> State -> Result String Context
 finish prog state =
-    let
-        remember name req env =
-            case Dict.get name env of
-                Just (Restricted existing _) ->
-                    Dict.insert name (Restricted (combine req existing) name) env
+    finishStep prog state
+        |> Result.map (\st -> Dict.foldl (\k ( _, req ) -> Dict.insert k (Restricted req k)) st.substitutions st.restrictions)
 
-                _ ->
-                    Dict.insert name (Restricted req name) env
+hasNumeric : Sort -> Bool
+hasNumeric sort =
+    case sort of
+        Restricted req _ -> sourceBound req == Numeric
+        Rigid (Just req) _ -> sourceBound req == Numeric
+        Named _ args -> List.any hasNumeric args
+        Fields _ fs -> List.any (Tuple.second >> hasNumeric) fs
+        -- fallback-ok: Plain generics and unconstrained rigids carry no numeric bound.
+        _ -> False
 
-        propagate req t env =
-            case t of
-                Generic name ->
-                    remember name req env
-
-                Restricted existing name ->
-                    remember name (combine existing req) env
-
-                Named _ args ->
-                    List.foldl (propagate req) env args
-
-                Fields _ fields ->
-                    List.foldl (Tuple.second >> propagate req) env fields
-
-                Rigid _ _ ->
-                    env
-
-        appendable t =
-            case t of
-                Rigid bound _ ->
-                    List.member bound [ Just Appendable, Just OrderedAppend, Just EqualityAppend ]
-
-                _ ->
-                    List.member (typeName t) [ "String", "List" ]
-
-        apply req t env =
-            case t of
-                Generic name ->
-                    Ok (remember name req env)
-
-                Restricted existing name ->
-                    Ok (remember name (combine existing req) env)
-
-                _ ->
-                    if List.member req [ Appendable, OrderedAppend, EqualityAppend ] && not (appendable t) then
-                        Err "Only strings and lists can be appended"
-
-                    else if List.member req [ Ordered, OrderedAppend ] then
-                        if isComparable t then
-                            Ok (propagate Ordered t env)
-
-                        else
-                            Err "Invalid ordering on a non-comparable type"
-
-                    else if List.member req [ Equality, EqualityAppend ] then
-                        if allowsEquality prog t then
-                            Ok (propagate Equality t env)
-
-                        else
-                            Err "Elm equality is undefined for functions or unconstrained values"
-
-                    else
-                        Ok env
-
-        checkOne ( req, t ) acc =
-            acc |> Result.andThen (apply req (resolve state.substitutions t))
-    in
-    List.foldl checkOne (Ok state.substitutions) state.constraints
-
+specializeNumeric : Sort -> Sort
+specializeNumeric =
+    substitute (\req name -> if sourceBound req == Numeric then int else Restricted req name) Generic
 
 {-| Reconcile independently inferred premise contexts and a set of
 same-scope term constraints. An open judgment records every variable
 dependency, including those no longer printed in its conclusion.
 -}
 judge : Program -> List Context -> List ( Expr, Sort ) -> Result String Context
-judge prog contexts terms =
-    solve prog contexts terms |> Result.map Tuple.first
+judge =
+    judgeChecked False
 
+judgeChecked : Bool -> Program -> List Context -> List ( Expr, Sort ) -> Result String Context
+judgeChecked rejectPolyGlobals prog contexts terms =
+    judgeSorts rejectPolyGlobals prog contexts terms [] |> Result.map Tuple.first
 
-solve : Program -> List Context -> List ( Expr, Sort ) -> Result String ( Context, Context )
-solve prog contexts terms =
-    let
-        names =
-            List.foldl (\( expr, _ ) acc -> Set.union (Elm.freeVars expr) acc)
-                (Set.fromList (List.concatMap Dict.keys contexts))
-                terms
-                |> Set.filter Elm.variable
+judgeSorts : Bool -> Program -> List Context -> List ( Expr, Sort ) -> List ( String, Sort ) -> Result String ( Context, Dict String Sort )
+judgeSorts rejectPolyGlobals prog contexts terms queries =
+    if List.all (Tuple.first >> Elm.withinTermBudget) terms then
+        solveWith rejectPolyGlobals instantiate prog contexts terms
+            |> Result.andThen (\( ctx, sub ) -> resolveAll (Dict.fromList queries) sub |> Result.map (Tuple.pair ctx))
+    else
+        Err "Expression exceeds the checked budget"
 
-        scope =
-            Set.foldl (\x -> Dict.insert x (Generic ("@" ++ x))) Dict.empty names
-
-        merge ctx res =
-            res
-                |> Result.andThen
-                    (\st ->
-                        Dict.foldl (\x t acc -> acc |> Result.andThen (unify (Generic ("@" ++ x)) (instantiate st t))) (Ok (next st)) ctx
-                    )
-    in
+checkNoPolyGlobals : List Sort -> Context -> Result String Context
+checkNoPolyGlobals globals sub =
     List.foldl
-        (\( term, sort ) acc -> acc |> Result.andThen (expression prog (monomorphic scope) term sort))
-        (List.foldl merge (Ok initial) contexts)
-        terms
-        |> Result.andThen (finish prog)
-        |> Result.map (\sub -> ( Dict.map (\_ t -> resolve sub t) scope, sub ))
+        (\t acc ->
+            acc |> Result.andThen (\_ -> resolve sub t |> Result.andThen (\v -> if hasNumeric v then Err "Polymorphic numeric global cannot rely on native wrapping" else Ok sub))
+        )
+        (Ok sub)
+        globals
 
+mergeContexts : (State -> Sort -> Sort) -> List Context -> Checked
+mergeContexts adapt contexts =
+    let merge ctx res = res |> Result.andThen (\st -> Dict.foldl (\x t acc -> acc |> Result.andThen (unify (Generic ("@" ++ x)) (adapt st t))) (Ok (next st)) ctx) in
+    List.foldl merge (Ok initial) contexts
+
+checkTerms : Program -> Scope -> List ( Expr, Sort ) -> State -> Checked
+checkTerms prog scope terms state =
+    List.foldl (\( term, sort ) acc -> acc |> Result.andThen (expression prog scope term sort)) (Ok state) terms
+
+solveWith : Bool -> (State -> Sort -> Sort) -> Program -> List Context -> List ( Expr, Sort ) -> Result String ( Context, Context )
+solveWith rejectPolyGlobals adapt prog contexts terms =
+    let
+        names = List.foldl (\( expr, _ ) acc -> Set.union (Elm.freeVars expr) acc) (Set.fromList (List.concatMap Dict.keys contexts)) terms |> Set.filter Elm.variable
+        scope = Set.foldl (\x -> Dict.insert x (Generic ("@" ++ x))) Dict.empty names
+        solved = mergeContexts adapt contexts |> Result.andThen (checkTerms prog (monomorphic scope) terms)
+        finished =
+            if rejectPolyGlobals then solved |> Result.andThen (\st -> finish prog st |> Result.andThen (\sub -> checkNoPolyGlobals st.numericGlobals sub))
+            else solved |> Result.andThen (finish prog)
+    in
+    finished |> Result.andThen (\sub -> resolveAll scope sub |> Result.map (\ctx -> ( ctx, sub )))
 
 {-| Rigid variables enforce the declared scope during inference. They
 are never serialized or exposed in a binder.
 -}
 releaseVariables : Sort -> Sort
-releaseVariables t =
+releaseVariables =
+    releaseWith ""
+
+releaseWith : String -> Sort -> Sort
+releaseWith prefix t =
     case t of
-        Rigid Nothing x ->
-            Generic x
+        Rigid Nothing x -> Generic (prefix ++ x)
+        Rigid (Just req) x -> Restricted req (prefix ++ x)
+        Named tag args -> Named tag (List.map (releaseWith prefix) args)
+        Fields row fields -> Fields (Maybe.map (\x -> if String.startsWith "!" x then prefix ++ String.dropLeft 1 x else x) row) (List.map (Tuple.mapSecond (releaseWith prefix)) fields)
+        -- fallback-ok: Non-rigid types need no variable release.
+        _ -> t
 
-        Rigid (Just req) x ->
-            Restricted req x
+rigidVars : Sort -> Set String
+rigidVars sort =
+    case sort of
+        Rigid _ name -> Set.singleton name
+        Named _ args -> List.foldl (rigidVars >> Set.union) Set.empty args
+        Fields (Just row) fs -> List.foldl (Tuple.second >> rigidVars >> Set.union) (if String.startsWith "!" row then Set.singleton (String.dropLeft 1 row) else Set.empty) fs
+        Fields Nothing fs -> List.foldl (Tuple.second >> rigidVars >> Set.union) Set.empty fs
+        -- fallback-ok: Only rigid variables and rigid rows belong to the judgment scope.
+        _ -> Set.empty
 
-        Named tag args ->
-            Named tag (List.map releaseVariables args)
+freshenAvoid : Set String -> List Sort -> (Sort -> Sort)
+freshenAvoid avoid sorts =
+    let
+        present = List.foldl (\t -> Set.union (variables t)) Set.empty sorts
+        assign name ( used, acc ) =
+            let freshId = Elm.freshName used name
+            in ( Set.insert freshId used, Dict.insert name freshId acc )
+        mapping = Set.foldl assign ( Set.union avoid present, Dict.empty ) (Set.intersect avoid present) |> Tuple.second
+    in
+    if Dict.isEmpty mapping then identity
+    -- fallback-ok: Non-colliding variables retain their names.
+    else mapVariables (\x -> Generic (Dict.get x mapping |> Maybe.withDefault x))
 
-        Fields row fields ->
-            Fields
-                (Maybe.map
-                    (\x ->
-                        if String.startsWith "!" x then
-                            String.dropLeft 1 x
-
-                        else
-                            x
-                    )
-                    row
-                )
-                (List.map (\( k, v ) -> ( k, releaseVariables v )) fields)
-
-        _ ->
-            t
-
-
-{-| A type substitution applies to the whole remaining statement, not
-only the first term quantifier. A hypothesis may contain fixed type
-variables and cannot be treated as a polymorphic lemma.
+{-| A type substitution applies simultaneously to the context and remaining
+statement. A hypothesis may contain fixed type variables and stays monomorphic.
 -}
-specialize : Bool -> Program -> Context -> Sort -> Expr -> Result String ( Context, Sort -> Sort )
-specialize polymorphic prog context sort term =
-    if not polymorphic then
+specialize : Bool -> Set String -> Program -> Context -> Sort -> Expr -> Result String ( Context, Sort -> Sort )
+specialize polymorphic bodyVars prog context sort term =
+    if not (Elm.withinTermBudget term) then
+        Err "Expression exceeds the checked budget"
+    else if not polymorphic then
         judge prog [ context ] [ ( term, rigid sort ) ] |> Result.map (\ctx -> ( ctx, identity ))
-
     else
         let
-            apply ( ctx, sub ) =
-                let
-                    replace name =
-                        case resolve sub (Generic ("inst:" ++ name)) of
-                            Generic _ ->
-                                Generic name
-
-                            Restricted req _ ->
-                                Restricted req name
-
-                            t ->
-                                releaseVariables t
-                in
-                ( ctx, mapVariables replace )
+            allVars = Dict.foldl (\_ t -> Set.union (rigidVars t)) (variables sort) context
+            external = Set.diff bodyVars allVars
+            apply ( ctx0, sub ) =
+                let varMap = Set.foldl (\name -> Dict.insert name (Generic ("inst:" ++ name))) Dict.empty allVars
+                in resolveAll varMap sub
+                    |> Result.map
+                        (\res0 ->
+                            let
+                                rename = freshenAvoid external (Dict.values ctx0 ++ Dict.values res0)
+                                resolved = Dict.map (\_ -> rename) res0
+                            in
+                            -- fallback-ok: Variables outside the quantified scope keep their identities.
+                            ( Dict.map (\_ -> rename) ctx0, mapVariables (\x -> Dict.get x resolved |> Maybe.withDefault (Generic x)) )
+                        )
         in
-        solve prog [ context ] [ ( term, freshen "inst:" sort ) ] |> Result.map apply
-
+        solveWith False (\st -> instantiate st >> releaseWith "inst:") prog [ context ] [ ( term, freshen "inst:" sort ) ] |> Result.andThen apply
 
 infer : Program -> Context -> Expr -> Result String Sort
 infer prog vars expr =
+    let
+        used =
+            Dict.foldl (\_ t -> Set.union (variables t)) Set.empty vars
+    in
     expression prog (monomorphic (Dict.map (\_ t -> rigid t) vars)) expr (Generic "$result") initial
         |> Result.andThen (finish prog)
-        |> Result.map (\sub -> releaseVariables (resolve sub (Generic "$result")))
-
+        |> Result.andThen (\sub -> resolve sub (Generic "$result"))
+        |> Result.map (\t -> releaseVariables (freshenAvoid used [ t ] t))
 
 check : Program -> Context -> Expr -> Sort -> Result String Context
 check prog locals expr sort =
     expression prog (monomorphic locals) expr sort initial
         |> Result.andThen (finish prog)
-        |> Result.map (\sub -> Dict.map (\_ t -> resolve sub t) locals)
+        |> Result.andThen (resolveAll locals)
 
-
-checkDeclaration : Program -> Elm.FuncDecl -> Result String Sort
-checkDeclaration prog fn =
+checkGroup : Usage -> Program -> List Elm.FuncDecl -> Result String Context
+checkGroup usage prog group =
     let
-        term =
-            List.foldr ELam fn.body fn.params
+        prefix =
+            if List.length group == 1 then
+                always "decl:"
 
-        expected =
-            Dict.get fn.name prog.signatures |> Maybe.map (freshen "decl:") |> Maybe.withDefault (Generic "$result")
+            else
+                \name -> "decl:" ++ name ++ ":"
+
+        seed fn =
+            let
+                placeholder =
+                    List.foldr arrow (Generic "$return") (List.map (\x -> Generic ("$param:" ++ x)) fn.params)
+
+                scheme =
+                    -- fallback-ok: Unannotated members share provisional monotypes.
+                    Dict.get fn.name prog.signatures |> Maybe.withDefault placeholder
+            in
+            ( fn, freshen (prefix fn.name) scheme )
+
+        members =
+            List.map seed group
+
+        current =
+            Dict.fromList (List.map (\( fn, t ) -> ( fn.name, t )) members)
+
+        checkOne ( fn, t ) state =
+            expression prog Dict.empty (List.foldr ELam fn.body fn.params) t { state | owner = fn.name }
+                |> Result.mapError (owned fn.name)
+
+        resolved sub name sort =
+            Result.map2 (Dict.insert name) (resolve sub sort |> Result.mapError (owned name))
     in
-    expression prog Dict.empty term expected { initial | current = Just ( fn.name, expected ) }
+    List.foldl (\member -> Result.andThen (checkOne member)) (Ok { initial | usage = usage, current = current }) members
         |> Result.andThen (finish prog)
-        |> Result.map (\sub -> resolve sub expected)
-        |> Result.mapError (\err -> fn.name ++ ": " ++ err)
+        |> Result.andThen (\sub -> Dict.foldl (resolved sub) (Ok Dict.empty) current)
 
+declarationError : Usage -> Program -> Elm.FuncDecl -> Maybe String
+declarationError usage prog fn =
+    let
+        fail reason =
+            Just (fn.name ++ ": " ++ reason)
+    in
+    case Dict.get fn.name prog.signatures of
+        Nothing -> fail "missing signature"
+
+        Just declared ->
+            if Set.size (Set.fromList fn.params) /= List.length fn.params then
+                fail "duplicate parameters"
+
+            else if not (validate prog declared) then
+                fail ("invalid or unsupported annotation " ++ describe declared)
+
+            else
+                case checkGroup usage prog [ fn ] of
+                    Err reason -> Just reason
+
+                    Ok inferred ->
+                        if Dict.get fn.name inferred |> Maybe.map (\t -> generalEnough prog t declared) |> (==) (Just True) then
+                            Nothing
+
+                        else
+                            fail "signature is more general than its implementation"
+
+{-| Every non-core tag has one constructor scheme, with distinct formal
+parameters in the result binding all variables in its fields.
+-}
+validConstructors : Program -> Bool
+validConstructors prog =
+    let
+        custom =
+            Dict.filter (\name _ -> not (Dict.member name Elm.preludeProgram.types)) prog.types
+
+        validCtor owner ctor =
+            case Dict.get ctor.name prog.constructors of
+                Nothing -> False
+
+                Just scheme ->
+                    let
+                        family =
+                            result scheme
+
+                        params =
+                            variables family
+                    in
+                    String.contains "." ctor.name
+                        && not (Dict.member ctor.name prog.funcs)
+                        && List.length (arguments scheme)
+                        == ctor.arity
+                        && validate prog scheme
+                        && not (validate Elm.preludeProgram family)
+                        && variables scheme
+                        == params
+                        && (case family of
+                                Named name args -> name == owner && List.length args == Set.size params && List.all isParameter args
+
+                                -- fallback-ok: Every constructor must return its own named family.
+                                _ -> False
+                           )
+
+        isParameter sort =
+            case sort of
+                Generic _ -> True
+
+                -- fallback-ok: Constructor parameters must be plain type variables.
+                _ -> False
+
+        validType ( name, decl ) =
+            name == decl.name && String.contains "." name && not (List.isEmpty decl.ctors) && List.all (validCtor name) decl.ctors
+    in
+    List.all validType (Dict.toList custom)
+        && List.sort (List.concatMap (.ctors >> List.map .name) (Dict.values custom))
+        == Dict.keys prog.constructors
 
 validate : Program -> Sort -> Bool
 validate prog sort =
+    charge Dict.empty 512 65536 sort > 0 && validShape prog sort
+
+validShape : Program -> Sort -> Bool
+validShape prog sort =
     case sort of
-        Generic name ->
-            not (String.isEmpty name)
+        Generic name -> not (String.isEmpty name)
 
-        Restricted _ name ->
-            not (String.isEmpty name)
+        Restricted bound name -> bound == sourceBound bound && not (String.isEmpty name)
 
-        Rigid _ _ ->
-            False
+        Rigid _ _ -> False
 
         Fields row fields ->
+            -- fallback-ok: Closed rows have no row identifier to validate.
             Maybe.withDefault True (Maybe.map (\name -> not (String.isEmpty name || String.startsWith "!" name)) row)
                 && Elm.fieldNamesUnique fields
-                && List.all (Tuple.second >> validate prog) fields
+                && List.all (Tuple.second >> validShape prog) fields
 
         Named name args ->
             let
                 arity =
-                    case name of
-                        "->" ->
-                            2
+                    if List.member name [ "Bool", "Char", "String", "Unit", "Int", "Order", "Proof.Proof", "Proof.Prop", "Proof.Steps" ] then
+                        0
 
-                        "List" ->
-                            1
+                    else if List.member name [ "List", "Maybe", "Array.Array", "Set.Set" ] then
+                        1
 
-                        "Maybe" ->
-                            1
+                    else if List.member name [ "->", "Result", "Pair", "Dict.Dict" ] then
+                        2
 
-                        "Result" ->
-                            2
+                    else if name == "Triple" then
+                        3
 
-                        "Pair" ->
-                            2
+                    else
+                        case Dict.get name prog.types |> Maybe.andThen (\t -> List.head t.ctors) |> Maybe.andThen (\c -> Dict.get c.name prog.constructors) |> Maybe.map result of
+                            Just (Named _ params) -> List.length params
 
-                        "Triple" ->
-                            3
-
-                        "Array.Array" ->
-                            1
-
-                        "Set.Set" ->
-                            1
-
-                        "Dict.Dict" ->
-                            2
-
-                        _ ->
-                            if List.member name [ "Bool", "Char", "String", "Unit", "Int", "Order", "Proof.Proof", "Proof.Prop", "Proof.Steps" ] then
-                                0
-
-                            else
-                                case Dict.get name prog.types |> Maybe.andThen (\t -> List.head t.ctors) |> Maybe.andThen (\c -> Dict.get c.name prog.constructors) of
-                                    Just scheme ->
-                                        case result scheme of
-                                            Named _ params ->
-                                                List.length params
-
-                                            _ ->
-                                                -1
-
-                                    Nothing ->
-                                        -1
+                            -- fallback-ok: A missing constructor family cannot match any argument count.
+                            _ -> -1
             in
-            List.length args == arity && List.all (validate prog) args
-
+            List.length args == arity && List.all (validShape prog) args
 
 generalEnough : Program -> Sort -> Sort -> Bool
 generalEnough prog inferred declared =
-    case unify (freshen "inferred:" inferred) (rigid declared) initial |> Result.andThen (finish prog) of
-        Ok _ ->
-            True
+    (unify (freshen "inferred:" inferred) (rigid declared) initial |> Result.andThen (finish prog) |> Result.toMaybe) /= Nothing
 
-        Err _ ->
-            False
+type Domain
+    = Empty
+    | NonRecord
+    | Row (List String)
 
-
-{-| Finite constructor trees provide witnesses. A cycle by itself does
-not inhabit a type. A function can be inhabited by a constant function.
+{-| The fixed point includes row labels. A nonempty type may still be
+an impossible record extension. Recursive edges can only use completed
+positive evidence. Revisit blocked cycles if this pass found a witness.
 -}
+type alias InhabitedMemo =
+    { known : Set ( String, List ( String, List String ) ), visited : Set ( String, List ( String, List String ) ), fuel : Int }
+
 inhabited : Program -> Sort -> Bool
 inhabited prog sort =
-    let
-        go seen t =
-            case t of
-                Generic _ ->
-                    True
+    inhabitedSettle prog sort Set.empty 4096
 
-                Restricted _ _ ->
-                    True
+inhabitedSettle : Program -> Sort -> Set ( String, List ( String, List String ) ) -> Int -> Bool
+inhabitedSettle prog sort known fuel =
+    if fuel <= 0 then False
+    else
+        case inhabitedVisit prog Dict.empty sort { known = known, visited = Set.empty, fuel = fuel } of
+            ( Empty, pass ) -> pass.fuel > 0 && pass.known /= known && inhabitedSettle prog sort pass.known pass.fuel
+            -- fallback-ok: Both ordinary and record domains contain a value.
+            _ -> True
 
-                Rigid _ _ ->
-                    False
+inhabitedKeyPart : Domain -> ( String, List String )
+inhabitedKeyPart domain =
+    case domain of
+        Empty -> ( "", [] )
+        NonRecord -> ( "N", [] )
+        Row labels -> ( "R", labels )
 
-                Fields _ fs ->
-                    List.all (Tuple.second >> go seen) fs
+inhabitedExtend : List String -> Domain -> List Domain -> Domain
+inhabitedExtend names fields items =
+    case ( List.all (\d -> d /= Empty) items, fields ) of
+        ( True, Row more ) ->
+            case List.foldl (\n m -> Maybe.andThen (\s -> if Set.member n s then Nothing else Just (Set.insert n s)) m) (Just (Set.fromList more)) names of
+                Just labels -> Row (Set.toList labels)
+                Nothing -> Empty
+        -- fallback-ok: Only inhabited records supply a row.
+        _ -> Empty
 
-                Named "->" [ _, output ] ->
-                    go seen output
+inhabitedZipDistinct : List Sort -> List Domain -> Dict String Domain -> Maybe (Dict String Domain)
+inhabitedZipDistinct params values acc =
+    case ( params, values ) of
+        ( _, [] ) -> Just acc
+        ( [], _ ) -> Nothing
+        ( p :: ps, v :: vs ) ->
+            let k = describe p in
+            if Dict.member k acc then Nothing else inhabitedZipDistinct ps vs (Dict.insert k v acc)
 
-                Named name args ->
-                    if List.member name [ "List", "Maybe", "Set.Set", "Dict.Dict", "Array.Array", "Int", "String", "Char", "Unit", "Bool", "Order" ] then
-                        True
+inhabitedBuiltin : String -> Bool
+inhabitedBuiltin name =
+    case name of
+        "List" -> True
+        "Maybe" -> True
+        "Set.Set" -> True
+        "Dict.Dict" -> True
+        "Array.Array" -> True
+        "Int" -> True
+        "String" -> True
+        "Char" -> True
+        "Unit" -> True
+        "Bool" -> True
+        "Order" -> True
+        -- fallback-ok: Only listed built-in type names are always inhabited.
+        _ -> False
 
-                    else if Set.member name seen then
-                        False
-
+inhabitedVisit : Program -> Dict String Domain -> Sort -> InhabitedMemo -> ( Domain, InhabitedMemo )
+inhabitedVisit prog env t memo =
+    if memo.fuel <= 0 then ( Empty, memo )
+    else
+        let
+            nextMemo = { known = memo.known, visited = memo.visited, fuel = memo.fuel - 1 }
+            survey bindings items initMemo =
+                let
+                    ( rev, done ) =
+                        List.foldl
+                            (\item ( acc, cur ) ->
+                                if cur.fuel <= 0 then ( Empty :: acc, cur )
+                                else let ( d, afterItem ) = inhabitedVisit prog bindings item cur in ( d :: acc, afterItem )
+                            )
+                            ( [], initMemo )
+                            items
+                in
+                ( List.reverse rev, done )
+        in
+        case t of
+            -- fallback-ok: Free variables range over inhabited domains.
+            Generic x -> ( Dict.get x env |> Maybe.withDefault NonRecord, nextMemo )
+            Restricted _ _ -> ( NonRecord, nextMemo )
+            Rigid _ _ -> ( Empty, nextMemo )
+            Fields row fs ->
+                let
+                    ( items, after ) = survey env (List.map Tuple.second fs) nextMemo
+                    -- fallback-ok: An absent or abstract extension adds no known fields.
+                    base = Maybe.andThen (\x -> Dict.get x env) row |> Maybe.withDefault (Row [])
+                in
+                ( inhabitedExtend (List.map Tuple.first fs) base items, after )
+            Named "->" [ _, output ] ->
+                let ( d, after ) = inhabitedVisit prog env output nextMemo in
+                ( if d == Empty then Empty else NonRecord, after )
+            Named name args ->
+                if inhabitedBuiltin name then ( NonRecord, nextMemo )
+                else
+                    let
+                        ( values, after ) = survey env args nextMemo
+                        key = ( name, List.map inhabitedKeyPart values )
+                        -- fallback-ok: An unknown type has no witnesses.
+                        ctors = Dict.get name prog.types |> Maybe.map (.ctors >> List.filterMap (\c -> ctorScheme prog c.name)) |> Maybe.withDefault []
+                    in
+                    if after.fuel <= 0 then ( Empty, after )
+                    else if Set.member key after.known then ( NonRecord, after )
+                    else if Set.member key after.visited then ( Empty, after )
                     else
-                        case Dict.get name prog.types of
-                            Nothing ->
-                                False
-
-                            Just decl ->
-                                List.any
-                                    (\ctor ->
-                                        case ctorScheme prog ctor.name of
-                                            Nothing ->
-                                                False
-
-                                            Just scheme ->
-                                                case result scheme of
-                                                    Named _ params ->
-                                                        let
-                                                            mapping =
-                                                                List.map2
-                                                                    (\param value ->
-                                                                        case param of
-                                                                            Generic x ->
-                                                                                ( x, value )
-
-                                                                            _ ->
-                                                                                ( "", value )
-                                                                    )
-                                                                    params
-                                                                    args
-                                                                    |> Dict.fromList
-                                                        in
-                                                        List.all (substitute mapping >> go (Set.insert name seen)) (arguments scheme)
-
-                                                    _ ->
-                                                        False
-                                    )
-                                    decl.ctors
-    in
-    go Set.empty sort
+                        let
+                            checkCtor scheme ( found, cur ) =
+                                if found || cur.fuel <= 0 then ( found, cur )
+                                else
+                                    case result scheme of
+                                        Named owner params ->
+                                            if owner == name then
+                                                case inhabitedZipDistinct params values Dict.empty of
+                                                    Just bindings ->
+                                                        let ( ds, done ) = survey bindings (arguments scheme) cur in
+                                                        ( List.all (\d -> d /= Empty) ds, done )
+                                                    Nothing -> ( False, cur )
+                                            else ( False, cur )
+                                        -- fallback-ok: Only a constructor of the current family can supply a new witness.
+                                        _ -> ( False, cur )
+                        in
+                        case List.foldl checkCtor ( False, { known = after.known, visited = Set.insert key after.visited, fuel = after.fuel } ) ctors of
+                            ( True, pass ) -> ( NonRecord, { known = Set.insert key pass.known, visited = pass.visited, fuel = pass.fuel } )
+                            ( False, pass ) -> ( Empty, pass )

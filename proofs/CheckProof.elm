@@ -12,8 +12,8 @@ acceptance theorem quantifies over all goals and all certificates.
 import Array exposing (Array)
 import Proof exposing (Proof, auto, byCases, claim, equal, forAll, implies, refl, rewrite, terminatesBy, use)
 import Prover.Check as Check exposing (CertNode(..), Certificate)
-import Prover.Elm as Elm exposing (Binder, Expr, Program)
-import Prover.Spec as Spec exposing (Formula(..), IntAxiom, Rule(..), Theorem)
+import Prover.Elm as Elm exposing (Binder, Expr)
+import Prover.Spec as Spec exposing (Environment, Formula(..), IntAxiom, Rule(..), Theorem)
 
 
 ticksTerminate : Int -> List () -> Proof
@@ -21,12 +21,12 @@ ticksTerminate remaining acc =
     terminatesBy (Check.ticks remaining acc) remaining
 
 
-reduceZero : Program -> Expr -> Proof
+reduceZero : Environment -> Expr -> Proof
 reduceZero prog expr =
     claim (equal (Check.reduce 0 prog expr) expr) refl
 
 
-reduceStepsZero : Program -> Expr -> Proof
+reduceStepsZero : Environment -> Expr -> Proof
 reduceStepsZero prog expr =
     claim (equal (Check.reductionSteps 0 prog expr) [ ( RRefl expr, [] ) ]) refl
 
@@ -35,7 +35,7 @@ reduceStepsZero prog expr =
 the input itself is ill-typed. A successful reduction must produce the
 opaque proof of the exact requested endpoint.
 -}
-reduceSound : Int -> Program -> Expr -> Proof
+reduceSound : Int -> Environment -> Expr -> Proof
 reduceSound fuel prog expr =
     claim
         (equal (Check.replayReduce fuel prog expr)
@@ -49,7 +49,7 @@ reduceSound fuel prog expr =
         refl
 
 
-reduceProjection : Int -> Program -> Expr -> Proof
+reduceProjection : Int -> Environment -> Expr -> Proof
 reduceProjection fuel prog expr =
     claim
         (equal (Check.reduce fuel prog expr)
@@ -61,7 +61,7 @@ reduceProjection fuel prog expr =
         refl
 
 
-traceProjection : Int -> Program -> Expr -> Proof
+traceProjection : Int -> Environment -> Expr -> Proof
 traceProjection fuel prog expr =
     claim
         (equal (Check.reductionSteps fuel prog expr)
@@ -108,19 +108,19 @@ factsOfGet i table =
         (rewrite (factsOfIdentity table) refl)
 
 
-checkNodeSound : Program -> Array Theorem -> CertNode -> Proof
+checkNodeSound : Environment -> Array Theorem -> CertNode -> Proof
 checkNodeSound prog table node =
     claim (equal (Check.checkNode prog (Check.factsOf table) node) (Check.replayNode prog table node))
         (rewrite (factsOfIdentity table) refl)
 
 
-foldNodesSound : Program -> Array Theorem -> List CertNode -> Proof
+foldNodesSound : Environment -> Array Theorem -> List CertNode -> Proof
 foldNodesSound prog table nodes =
     claim (equal (Check.foldNodes prog (Check.factsOf table) nodes) (Check.replayNodes prog table nodes))
         (rewrite (factsOfIdentity table) refl)
 
 
-replayNodeSound : Program -> Array Theorem -> CertNode -> Proof
+replayNodeSound : Environment -> Array Theorem -> CertNode -> Proof
 replayNodeSound prog table node =
     claim
         (equal (Check.replayNode prog table node)
@@ -146,7 +146,7 @@ replayNodeSound prog table node =
         refl
 
 
-expandOneNodeSound : Program -> Array Int -> Int -> CertNode -> Proof
+expandOneNodeSound : Environment -> Array Int -> Int -> CertNode -> Proof
 expandOneNodeSound prog indices base node =
     claim
         (equal (Check.expandOneNode prog indices base node)
@@ -163,167 +163,167 @@ singleSound base rule premises =
 {-| Primitive node refinement. The lookup function is arbitrary, so the
 same equations cover both local replay and whole-certificate expansion.
 -}
-expandTrueIntro : Program -> (Int -> Maybe Int) -> Int -> Proof
+expandTrueIntro : Environment -> (Int -> Maybe Int) -> Int -> Proof
 expandTrueIntro prog lookup base =
     claim (equal (Check.expandUsing prog lookup base NTrueIntro) (Just ( [ ( RTrueIntro, [] ) ], base ))) refl
 
 
-expandAssume : Program -> (Int -> Maybe Int) -> Int -> Formula -> Proof
+expandAssume : Environment -> (Int -> Maybe Int) -> Int -> Formula -> Proof
 expandAssume prog lookup base p =
     claim (equal (Check.expandUsing prog lookup base (NAssume p)) (Just ( [ ( RAssume p, [] ) ], base ))) refl
 
 
-expandDischarge : Program -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
+expandDischarge : Environment -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
 expandDischarge prog lookup base p i =
     claim (equal (Check.expandUsing prog lookup base (NDischarge p i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RDischarge p) [ si ]))) refl
 
 
-expandModusPonens : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
+expandModusPonens : Environment -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
 expandModusPonens prog lookup base i j =
     claim (equal (Check.expandUsing prog lookup base (NModusPonens i j)) (Maybe.map2 (\si sj -> ( [ ( RModusPonens, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
 
 
-expandAndIntro : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
+expandAndIntro : Environment -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
 expandAndIntro prog lookup base i j =
     claim (equal (Check.expandUsing prog lookup base (NAndIntro i j)) (Maybe.map2 (\si sj -> ( [ ( RAndIntro, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
 
 
-expandAndLeft : Program -> (Int -> Maybe Int) -> Int -> Int -> Proof
+expandAndLeft : Environment -> (Int -> Maybe Int) -> Int -> Int -> Proof
 expandAndLeft prog lookup base i =
     claim (equal (Check.expandUsing prog lookup base (NAndLeft i)) (lookup i |> Maybe.andThen (\si -> Check.single base RAndLeft [ si ]))) refl
 
 
-expandAndRight : Program -> (Int -> Maybe Int) -> Int -> Int -> Proof
+expandAndRight : Environment -> (Int -> Maybe Int) -> Int -> Int -> Proof
 expandAndRight prog lookup base i =
     claim (equal (Check.expandUsing prog lookup base (NAndRight i)) (lookup i |> Maybe.andThen (\si -> Check.single base RAndRight [ si ]))) refl
 
 
-expandOrLeft : Program -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
+expandOrLeft : Environment -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
 expandOrLeft prog lookup base q i =
     claim (equal (Check.expandUsing prog lookup base (NOrLeft q i)) (lookup i |> Maybe.andThen (\si -> Check.single base (ROrLeft q) [ si ]))) refl
 
 
-expandOrRight : Program -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
+expandOrRight : Environment -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
 expandOrRight prog lookup base p i =
     claim (equal (Check.expandUsing prog lookup base (NOrRight p i)) (lookup i |> Maybe.andThen (\si -> Check.single base (ROrRight p) [ si ]))) refl
 
 
-expandOrElim : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Int -> Proof
+expandOrElim : Environment -> (Int -> Maybe Int) -> Int -> Int -> Int -> Int -> Proof
 expandOrElim prog lookup base i j k =
     claim (equal (Check.expandUsing prog lookup base (NOrElim i j k)) (Maybe.map3 (\si sj sk -> ( [ ( ROrElim, [ si, sj, sk ] ) ], base )) (lookup i) (lookup j) (lookup k))) refl
 
 
-expandNotIntro : Program -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
+expandNotIntro : Environment -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
 expandNotIntro prog lookup base p i =
     claim (equal (Check.expandUsing prog lookup base (NNotIntro p i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RNotIntro p) [ si ]))) refl
 
 
-expandNotElim : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
+expandNotElim : Environment -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
 expandNotElim prog lookup base i j =
     claim (equal (Check.expandUsing prog lookup base (NNotElim i j)) (Maybe.map2 (\si sj -> ( [ ( RNotElim, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
 
 
-expandExFalso : Program -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
+expandExFalso : Environment -> (Int -> Maybe Int) -> Int -> Formula -> Int -> Proof
 expandExFalso prog lookup base q i =
     claim (equal (Check.expandUsing prog lookup base (NExFalso q i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RExFalso q) [ si ]))) refl
 
 
-expandRefl : Program -> (Int -> Maybe Int) -> Int -> Expr -> Proof
+expandRefl : Environment -> (Int -> Maybe Int) -> Int -> Expr -> Proof
 expandRefl prog lookup base e =
     claim (equal (Check.expandUsing prog lookup base (NRefl e)) (Just ( [ ( RRefl e, [] ) ], base ))) refl
 
 
-expandSym : Program -> (Int -> Maybe Int) -> Int -> Int -> Proof
+expandSym : Environment -> (Int -> Maybe Int) -> Int -> Int -> Proof
 expandSym prog lookup base i =
     claim (equal (Check.expandUsing prog lookup base (NSym i)) (lookup i |> Maybe.andThen (\si -> Check.single base RSym [ si ]))) refl
 
 
-expandTrans : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
+expandTrans : Environment -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
 expandTrans prog lookup base i j =
     claim (equal (Check.expandUsing prog lookup base (NTrans i j)) (Maybe.map2 (\si sj -> ( [ ( RTrans, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
 
 
-expandStepTotal : Program -> (Int -> Maybe Int) -> Int -> Expr -> Proof
+expandStepTotal : Environment -> (Int -> Maybe Int) -> Int -> Expr -> Proof
 expandStepTotal prog lookup base e =
     claim (equal (Check.expandUsing prog lookup base (NStepTotal e)) (Just ( [ ( RStepTotal e, [] ) ], base ))) refl
 
 
-expandStepRaw : Program -> (Int -> Maybe Int) -> Int -> Expr -> Proof
+expandStepRaw : Environment -> (Int -> Maybe Int) -> Int -> Expr -> Proof
 expandStepRaw prog lookup base e =
     claim (equal (Check.expandUsing prog lookup base (NStepRaw e)) (Just ( [ ( RStepRaw e, [] ) ], base ))) refl
 
 
-expandDelta : Program -> (Int -> Maybe Int) -> Int -> Expr -> Proof
+expandDelta : Environment -> (Int -> Maybe Int) -> Int -> Expr -> Proof
 expandDelta prog lookup base e =
     claim (equal (Check.expandUsing prog lookup base (NDelta e)) (Just ( [ ( RDelta e, [] ) ], base ))) refl
 
 
-expandEvalRefl : Program -> (Int -> Maybe Int) -> Int -> Expr -> Proof
+expandEvalRefl : Environment -> (Int -> Maybe Int) -> Int -> Expr -> Proof
 expandEvalRefl prog lookup base e =
     claim (equal (Check.expandUsing prog lookup base (NEvalRefl e)) (Just ( [ ( REvalRefl e, [] ) ], base ))) refl
 
 
-expandEvalTrans : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
+expandEvalTrans : Environment -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
 expandEvalTrans prog lookup base i j =
     claim (equal (Check.expandUsing prog lookup base (NEvalTrans i j)) (Maybe.map2 (\si sj -> ( [ ( REvalTrans, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
 
 
-expandFinish : Program -> (Int -> Maybe Int) -> Int -> Int -> Proof
+expandFinish : Environment -> (Int -> Maybe Int) -> Int -> Int -> Proof
 expandFinish prog lookup base i =
     claim (equal (Check.expandUsing prog lookup base (NFinish i)) (lookup i |> Maybe.andThen (\si -> Check.single base RFinish [ si ]))) refl
 
 
-expandSubst : Program -> (Int -> Maybe Int) -> Int -> String -> Formula -> Int -> Int -> Proof
+expandSubst : Environment -> (Int -> Maybe Int) -> Int -> String -> Formula -> Int -> Int -> Proof
 expandSubst prog lookup base v t i j =
     claim (equal (Check.expandUsing prog lookup base (NSubst v t i j)) (Maybe.map2 (\si sj -> ( [ ( RSubst v t, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
 
 
-expandCtorDisj : Program -> (Int -> Maybe Int) -> Int -> Int -> Proof
+expandCtorDisj : Environment -> (Int -> Maybe Int) -> Int -> Int -> Proof
 expandCtorDisj prog lookup base i =
     claim (equal (Check.expandUsing prog lookup base (NCtorDisj i)) (lookup i |> Maybe.andThen (\si -> Check.single base RCtorDisj [ si ]))) refl
 
 
-expandCtorInj : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
+expandCtorInj : Environment -> (Int -> Maybe Int) -> Int -> Int -> Int -> Proof
 expandCtorInj prog lookup base f i =
     claim (equal (Check.expandUsing prog lookup base (NCtorInj f i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RCtorInj f) [ si ]))) refl
 
 
-expandForAllIntro : Program -> (Int -> Maybe Int) -> Int -> Binder -> Int -> Proof
+expandForAllIntro : Environment -> (Int -> Maybe Int) -> Int -> Binder -> Int -> Proof
 expandForAllIntro prog lookup base x i =
     claim (equal (Check.expandUsing prog lookup base (NForAllIntro x i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RForAllIntro x) [ si ]))) refl
 
 
-expandForAllElim : Program -> (Int -> Maybe Int) -> Int -> Expr -> Int -> Proof
+expandForAllElim : Environment -> (Int -> Maybe Int) -> Int -> Expr -> Int -> Proof
 expandForAllElim prog lookup base e i =
     claim (equal (Check.expandUsing prog lookup base (NForAllElim e i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RForAllElim e) [ si ]))) refl
 
 
-expandExistsIntro : Program -> (Int -> Maybe Int) -> Int -> Expr -> Binder -> Formula -> Int -> Proof
+expandExistsIntro : Environment -> (Int -> Maybe Int) -> Int -> Expr -> Binder -> Formula -> Int -> Proof
 expandExistsIntro prog lookup base e x b i =
     claim (equal (Check.expandUsing prog lookup base (NExistsIntro e x b i)) (lookup i |> Maybe.andThen (\si -> Check.single base (RExistsIntro e x b) [ si ]))) refl
 
 
-expandInduct : Program -> (Int -> Maybe Int) -> Int -> String -> Binder -> Formula -> List ( String, List String ) -> List Int -> Proof
+expandInduct : Environment -> (Int -> Maybe Int) -> Int -> String -> Binder -> Formula -> List ( String, List String ) -> List Int -> Proof
 expandInduct prog lookup base tn vn b cv idxs =
     claim (equal (Check.expandUsing prog lookup base (NInduct tn vn b cv idxs)) (Check.lookupAll lookup idxs |> Maybe.andThen (\mapped -> Check.single base (RInduct tn vn b cv) mapped))) refl
 
 
-expandNatInduct : Program -> (Int -> Maybe Int) -> Int -> String -> Formula -> Int -> Int -> Proof
+expandNatInduct : Environment -> (Int -> Maybe Int) -> Int -> String -> Formula -> Int -> Int -> Proof
 expandNatInduct prog lookup base vn b i j =
     claim (equal (Check.expandUsing prog lookup base (NNatInduct vn b i j)) (Maybe.map2 (\si sj -> ( [ ( RNatInduct vn b, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
 
 
-expandBoolCases : Program -> (Int -> Maybe Int) -> Int -> Expr -> Int -> Int -> Proof
+expandBoolCases : Environment -> (Int -> Maybe Int) -> Int -> Expr -> Int -> Int -> Proof
 expandBoolCases prog lookup base e i j =
     claim (equal (Check.expandUsing prog lookup base (NBoolCases e i j)) (Maybe.map2 (\si sj -> ( [ ( RBoolCases e, [ si, sj ] ) ], base )) (lookup i) (lookup j))) refl
 
 
-expandIntAxiom : Program -> (Int -> Maybe Int) -> Int -> IntAxiom -> Proof
+expandIntAxiom : Environment -> (Int -> Maybe Int) -> Int -> IntAxiom -> Proof
 expandIntAxiom prog lookup base ax =
     claim (equal (Check.expandUsing prog lookup base (NIntAxiom ax)) (Just ( [ ( RIntAxiom ax, [] ) ], base ))) refl
 
 
-expandCompute : Program -> (Int -> Maybe Int) -> Int -> Int -> Int -> Expr -> Expr -> Proof
+expandCompute : Environment -> (Int -> Maybe Int) -> Int -> Int -> Int -> Expr -> Expr -> Proof
 expandCompute prog lookup base left right a b =
     claim
         (equal (Check.expandUsing prog lookup base (NCompute left right a b))
@@ -340,7 +340,7 @@ expandCompute prog lookup base left right a b =
 {-| Both endpoints must coincide. The final two primitive steps reverse
 the right chain and join it to the left chain at the exact trace indices.
 -}
-computeSound : Program -> Int -> Int -> Int -> Expr -> Expr -> Proof
+computeSound : Environment -> Int -> Int -> Int -> Expr -> Expr -> Proof
 computeSound prog base left right a b =
     claim
         (equal (Check.computeExpansion prog base left right a b)
@@ -368,12 +368,12 @@ computeSound prog base left right a b =
         refl
 
 
-rejectNegativeLeft : Program -> (Int -> Maybe Int) -> Int -> Expr -> Expr -> Proof
+rejectNegativeLeft : Environment -> (Int -> Maybe Int) -> Int -> Expr -> Expr -> Proof
 rejectNegativeLeft prog lookup base a b =
     claim (equal (Check.expandUsing prog lookup base (NCompute -1 0 a b)) Nothing) refl
 
 
-rejectNegativeRight : Program -> (Int -> Maybe Int) -> Int -> Expr -> Expr -> Proof
+rejectNegativeRight : Environment -> (Int -> Maybe Int) -> Int -> Expr -> Expr -> Proof
 rejectNegativeRight prog lookup base a b =
     claim (equal (Check.expandUsing prog lookup base (NCompute 0 -1 a b)) Nothing) refl
 
@@ -381,7 +381,7 @@ rejectNegativeRight prog lookup base a b =
 {-| Failure propagates, a successful node advances the primitive index
 by its exact number of steps, and only the final index can be published.
 -}
-transitionSound : Program -> CertNode -> Maybe Check.Trace -> Proof
+transitionSound : Environment -> CertNode -> Maybe Check.Trace -> Proof
 transitionSound prog node state =
     claim
         (equal (Check.expandStep prog node state)
@@ -413,7 +413,7 @@ transitionSound prog node state =
         refl
 
 
-traceSound : Program -> List CertNode -> Array Int -> List ( Rule, List Int ) -> Int -> Proof
+traceSound : Environment -> List CertNode -> Array Int -> List ( Rule, List Int ) -> Int -> Proof
 traceSound prog nodes indices steps next =
     claim
         (equal (Check.expandNodesLoop prog nodes indices steps next)
@@ -429,7 +429,7 @@ EVERY incoming table, index, reversed primitive trace or failure. The
 cons step specializes the IH at the successor state, without assuming
 that the node checked successfully.
 -}
-expandFoldSound : Program -> List CertNode -> Proof
+expandFoldSound : Environment -> List CertNode -> Proof
 expandFoldSound prog nodes =
     case nodes of
         [] ->
@@ -453,7 +453,7 @@ expandFoldSound prog nodes =
                 (use (expandFoldSound prog rest))
 
 
-foldAt : Program -> List CertNode -> Maybe Check.Trace -> Proof
+foldAt : Environment -> List CertNode -> Maybe Check.Trace -> Proof
 foldAt prog nodes state =
     claim
         (equal (Check.expandFold prog nodes state)
@@ -462,7 +462,7 @@ foldAt prog nodes state =
         (use (expandFoldSound prog nodes))
 
 
-expansionSound : Program -> Certificate -> Proof
+expansionSound : Environment -> Certificate -> Proof
 expansionSound prog cert =
     claim
         (equal (Check.expandToSpec prog cert)
@@ -471,7 +471,7 @@ expansionSound prog cert =
         refl
 
 
-expandedTrace : Program -> Certificate -> Proof
+expandedTrace : Environment -> Certificate -> Proof
 expandedTrace prog cert =
     claim
         (equal (Check.expandToSpec prog cert)
@@ -489,12 +489,12 @@ expandedTrace prog cert =
         )
 
 
-emptyRejected : Program -> Formula -> Proof
+emptyRejected : Environment -> Formula -> Proof
 emptyRejected prog goal =
     claim (equal (Spec.derives prog goal []) False) refl
 
 
-deriveSound : Program -> Formula -> List ( Rule, List Int ) -> Proof
+deriveSound : Environment -> Formula -> List ( Rule, List Int ) -> Proof
 deriveSound prog goal steps =
     claim
         (equal (Spec.derives prog goal steps)
@@ -509,7 +509,7 @@ deriveSound prog goal steps =
         refl
 
 
-proveSound : Program -> Formula -> List ( Rule, List Int ) -> Proof
+proveSound : Environment -> Formula -> List ( Rule, List Int ) -> Proof
 proveSound prog goal steps =
     claim
         (equal (Spec.prove prog goal steps)
@@ -528,7 +528,7 @@ proveSound prog goal steps =
         refl
 
 
-acceptDefinition : Program -> Formula -> Certificate -> Proof
+acceptDefinition : Environment -> Formula -> Certificate -> Proof
 acceptDefinition prog goal cert =
     claim
         (equal (Check.accept prog goal cert)
@@ -546,7 +546,7 @@ acceptDefinition prog goal cert =
 folded primitive trace uses the induction hypothesis at every successor
 state, including the failure state.
 -}
-acceptFoldSound : Program -> Formula -> Certificate -> Proof
+acceptFoldSound : Environment -> Formula -> Certificate -> Proof
 acceptFoldSound prog goal cert =
     claim
         (implies (equal (Check.accept prog goal cert) True)
@@ -573,7 +573,7 @@ acceptFoldSound prog goal cert =
 {-| Universal soundness. No restriction on the number or kind of nodes,
 the referenced indices, the declared goal, or the program being checked.
 -}
-acceptSound : Program -> Formula -> Certificate -> Proof
+acceptSound : Environment -> Formula -> Certificate -> Proof
 acceptSound prog goal cert =
     claim
         (implies (equal (Check.accept prog goal cert) True)
