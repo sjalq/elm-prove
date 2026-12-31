@@ -1,0 +1,1531 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>elm-prove | Prover architecture</title>
+<meta name="description" content="An offline guide to elm-prove. Explore the LCF trust boundary, trace verification flows, inspect the proof lifecycle, and browse the 25-module reference.">
+<style>
+:root {
+  --ink:#121d2b; --body:#263446; --muted:#4c5c70; --cobalt:#18437a; --accent:#25589a;
+  --paper:#f5f6f9; --surface:#ffffff; --ice:#dce9f8; --tint:#edf3fa; --rule:#c9d3e0;
+  --wire:#496280; --line:#8598b0; --amber:#7c4d0a; --amber-bg:#fdf5e6; --amber-line:#c59b56;
+  --crimson:#8f1d38; --crimson-bg:#fbf0f3; --crimson-line:#b9687c;
+  --teal:#0e6257; --teal-bg:#e2f3f0; --teal-line:#6ba79e;
+  --heading:"Iowan Old Style","Palatino Linotype",Georgia,serif;
+  --type:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
+  --mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+  --radius:16px;
+}
+* { box-sizing:border-box }
+body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.48 var(--type); -webkit-font-smoothing:antialiased }
+h1,h2,h3,p,figure,ul,ol,dl,dd { margin:0 }
+button,select,summary,a { color:inherit; font:inherit; -webkit-tap-highlight-color:transparent; touch-action:manipulation }
+button,summary,select { cursor:pointer }
+button { appearance:none; border:none; padding:0; background:none }
+button:disabled { cursor:default; opacity:.45 }
+a { color:var(--cobalt); text-underline-offset:3px }
+a:hover { text-decoration-thickness:2px }
+button:focus-visible,select:focus-visible,summary:focus-visible,a:focus-visible { outline:3px solid #25589a; outline-offset:4px; z-index:5 }
+[hidden],#printdoc { display:none!important }
+strong { font-weight:650 }
+code { font:.89em/1.5 var(--mono); overflow-wrap:anywhere }
+h1,h2,h3 { text-wrap:balance }
+h1,h2,.brand { font-family:var(--heading); letter-spacing:-.028em; line-height:1.12 }
+h1 { font-size:clamp(33px,3.2vw,47px); font-weight:600 }
+h2 { font-size:28px; font-weight:600 }
+h3 { font-size:17px; line-height:1.32 }
+p,dd { color:var(--body); text-wrap:pretty }
+svg { display:block; overflow:visible; flex-shrink:0 }
+.ico { width:21px; height:21px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+.mark { width:36px; height:36px; color:var(--cobalt) }
+.bar,.wrap { max-width:1340px; margin:auto; padding-inline:clamp(20px,3.5vw,52px) }
+.mast { background:var(--surface); border-bottom:1px solid var(--rule) }
+.bar,.brand,.nav,.link,.control,.area-title,.hint,.info-title,.flow-picker,.ctl-group,.step-heading,.print-head,.print-foot { display:flex; align-items:center }
+.bar { min-height:76px; justify-content:space-between; gap:24px }
+.brand { gap:11px; color:var(--cobalt); text-decoration:none; font-weight:700; font-size:25px; white-space:nowrap }
+.brand small { font:500 14px/1.3 var(--type); margin-left:4px; border-left:1px solid var(--rule); padding:4px 0 4px 15px; letter-spacing:0; color:var(--muted) }
+.nav { gap:clamp(18px,2.3vw,34px); align-self:stretch; align-items:stretch }
+.nav a { position:relative; display:flex; align-items:center; text-decoration:none; white-space:nowrap; font-size:15px; color:var(--muted); font-weight:550 }
+.nav a[aria-current],.nav a:hover { color:var(--cobalt) }
+.nav a[aria-current] { font-weight:700 }
+.nav a[aria-current]::after { content:""; position:absolute; inset:auto 0 0; height:3px; background:var(--cobalt); border-radius:2px 2px 0 0 }
+.nav a:hover:not([aria-current]) { text-decoration:underline; text-underline-offset:6px }
+.control,.link { gap:8px; justify-content:center; min-height:43px; padding:9px 15px; font-size:14px; line-height:1.3; font-weight:600; border-radius:9px; text-decoration:none; color:var(--cobalt); background:var(--surface); border:1px solid var(--line) }
+.control:hover:not(:disabled),.link:hover { background:var(--tint); border-color:var(--cobalt) }
+.control .ico,.link .ico { width:18px; height:18px }
+.fill,.link.fill { background:var(--cobalt); border-color:var(--cobalt); color:white }
+.fill:hover:not(:disabled),.link.fill:hover { background:var(--accent) }
+.intro { display:flex; align-items:center; gap:24px; justify-content:space-between; padding:clamp(24px,3vw,36px) 0 22px }
+.intro p { font-size:clamp(16px,1.25vw,18px); margin-top:10px; max-width:76ch; color:var(--muted); line-height:1.5 }
+.intro .edition { font-size:14px; white-space:nowrap; color:var(--muted); display:grid; justify-items:end; gap:3px }
+.edition strong { font-size:15px; color:var(--cobalt) }
+.frame { border-radius:var(--radius); background:var(--surface); border:1px solid var(--rule); box-shadow:0 4px 16px #121d2b0d; display:grid; grid-template-columns:minmax(0,1fr) clamp(325px,27.5vw,375px) }
+.figure { min-width:0; padding:24px clamp(20px,2vw,30px); position:relative }
+.area-title,.hint { color:var(--muted); gap:8px; font-size:14px }
+.area-title { font-size:15.5px; font-weight:650; color:var(--ink) }
+.area-title .ico,.hint .ico { width:18px; height:18px }
+.area-title.untrusted { color:var(--amber) }
+.area-title.untrusted .ico { color:var(--amber) }
+.area-title.trusted { color:var(--cobalt) }
+.area-title.trusted .ico { color:var(--cobalt) }
+.map-top { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:18px }
+.map-grid,.crossing { --wire-width:clamp(42px,4.8vw,82px); display:grid; grid-template-columns:minmax(0,1fr) var(--wire-width) minmax(0,1fr) var(--wire-width) minmax(0,1fr); align-items:stretch; position:relative }
+.part { position:relative; border:1.35px solid var(--line); border-radius:12px; background:var(--surface); min-height:102px; padding:14px 8px 12px; display:flex; align-items:center; flex-direction:column; justify-content:center; gap:2px; color:var(--ink); line-height:1.25; text-align:center }
+.part .ico { width:25px; height:25px; margin-bottom:5px; color:var(--accent) }
+.part b { font-size:clamp(14.5px,1.15vw,17.5px); font-weight:650; letter-spacing:-.016em }
+.part small { font-size:13px; color:var(--muted); margin-top:2px }
+.part[aria-pressed=true] { background:var(--cobalt); border-color:var(--cobalt); color:white; box-shadow:0 0 0 4px var(--ice) }
+.part[aria-pressed=true] .ico,.part[aria-pressed=true] small { color:#dcecff }
+.part:hover:not([aria-pressed=true]) { background:var(--tint); border-color:var(--cobalt); box-shadow:0 0 0 2px var(--ice) }
+.untrusted-band .part:not([aria-pressed=true]) { border-color:var(--amber-line); background:var(--amber-bg) }
+.untrusted-band .part:not([aria-pressed=true]) .ico { color:var(--amber) }
+.untrusted-band .part:hover:not([aria-pressed=true]) { background:#fbecc8; border-color:var(--amber); box-shadow:0 0 0 2px #f6e1b2 }
+.gate-band .part:not([aria-pressed=true]) { border-color:var(--teal-line); background:var(--teal-bg) }
+.gate-band .part:not([aria-pressed=true]) .ico { color:var(--teal) }
+.gate-band .part:hover:not([aria-pressed=true]) { background:#d3ece8; border-color:var(--teal); box-shadow:0 0 0 2px #c8e7e2 }
+.tcb-band .part:not([aria-pressed=true]) { border-color:#7ea1c9; background:#f2f7fd }
+.tcb-band .part:not([aria-pressed=true]) .ico { color:var(--cobalt) }
+.tcb-band .part:hover:not([aria-pressed=true]) { background:var(--ice); border-color:var(--cobalt) }
+.connector { display:flex; position:relative; align-items:center; justify-content:center; color:var(--wire); min-width:0 }
+.connector svg { width:calc(100% - 8px); height:14px }
+.connector span { font-size:12px; position:absolute; bottom:calc(50% + 5px); font-weight:550; line-height:1.1; white-space:nowrap }
+.vertical { grid-column:1/-1; height:58px; gap:18px }
+.vertical svg { width:14px; height:calc(100% - 8px) }
+.vertical span { bottom:auto; font-size:12.5px; font-weight:550; color:var(--muted); text-align:left }
+.vertical .to-top { right:calc(50% + 16px); text-align:right }
+.vertical .to-bot { left:calc(50% + 16px) }
+.crossing { height:112px }
+.crossing::before { content:""; position:absolute; left:14%; right:14%; top:56%; border-top:1.5px dashed var(--cobalt) }
+.crossing .branch { color:var(--wire); position:absolute; inset:4px 0; width:100%; height:calc(100% - 8px) }
+.branch-label { z-index:1; position:relative; margin:0 auto; grid-row:1; align-self:center; font-size:12.5px; line-height:1.3; font-weight:600; color:var(--muted); padding:4px 8px; background:var(--surface); text-align:center }
+.branch-label.reads { grid-column:1 }
+.branch-label.writes { grid-column:5 }
+.tcb-heading { grid-column:1/-1; grid-row:1; align-self:end; justify-self:center; margin-bottom:10px; white-space:nowrap; background:var(--surface); padding:2px 10px; z-index:1; border-radius:99px }
+.map-bottom { display:flex; gap:12px; margin-top:18px; align-items:baseline; justify-content:center; font-size:13.5px; color:var(--muted); text-align:center; flex-wrap:wrap }
+.map-bottom a { font-weight:650 }
+.side { background:var(--tint); border-left:1px solid var(--rule); border-radius:0 var(--radius) var(--radius) 0; min-width:0; padding:clamp(22px,2.2vw,32px); display:flex; flex-direction:column; position:relative; overflow:hidden }
+.seal { position:absolute; right:-48px; top:-64px; width:205px; height:205px; color:var(--cobalt); opacity:.11; pointer-events:none }
+.info-title { gap:8px; font-size:14px; color:var(--cobalt); font-weight:650; position:relative; margin-bottom:18px }
+.info-title .ico { width:22px; height:22px }
+.info-title.amber { color:var(--amber) }
+.info-title.teal { color:var(--teal) }
+.info-body { display:flex; flex-direction:column; gap:14px; position:relative; height:100%; min-width:0 }
+.info-body p { font-size:15.5px; line-height:1.52 }
+.info-body .fact { border-left:3px solid var(--accent); padding:0 0 0 13px; font-size:14.5px; color:var(--cobalt) }
+.info-body .fact strong { display:block; color:var(--ink); margin-bottom:3px }
+.info-tail { margin-top:auto; display:grid; gap:18px; padding-top:8px }
+.paths { color:var(--muted); min-width:0; line-height:1.45; font-size:13px }
+.paths b { display:block; color:var(--body); font-size:13px; margin-bottom:5px; font-weight:650 }
+.paths code { display:block; font-size:12.5px; overflow-wrap:anywhere; white-space:normal }
+.elm-block { border:1px solid var(--rule); border-radius:10px; background:#f7f9fc; overflow:hidden; margin-top:2px }
+.elm-head { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:7px 12px; background:#edf2f8; border-bottom:1px solid var(--rule); font-size:12px; font-weight:600; color:var(--muted) }
+.elm-head code { font-size:11.5px; color:var(--cobalt) }
+pre.elm { margin:0; padding:11px 13px; overflow-x:auto; font:12.5px/1.52 var(--mono); color:var(--ink); tab-size:4; white-space:pre }
+pre.elm .kw { color:#18437a; font-weight:650 }
+pre.elm .ty { color:#0d5c53; font-weight:650 }
+pre.elm .fn { color:#121d2b; font-weight:650 }
+pre.elm .op { color:#5b3d8c }
+pre.elm .str,pre.elm .num { color:#8c4a08 }
+pre.elm .cmt { color:#5c6e82; font-style:italic }
+.elm-showcase { margin-top:20px; display:grid; grid-template-columns:1fr 1fr; gap:18px }
+.elm-panel { border:1px solid var(--rule); border-radius:var(--radius); background:var(--surface); padding:20px 22px; display:flex; flex-direction:column; gap:12px }
+.elm-panel h2 { font-size:21px }
+.elm-panel p { font-size:14.5px; line-height:1.45 }
+.elm-panel .elm-block { margin-top:auto }
+.flow-code { margin-top:18px }
+.side .elm-block { background:var(--surface) }
+.side pre.elm { padding:9px 11px; font-size:11.8px; line-height:1.46 }
+.info-tail .link { justify-content:space-between; min-height:46px }
+.footer { display:flex; justify-content:space-between; gap:16px; align-items:center; padding:19px 0 27px; color:var(--muted); font-size:13px }
+.footer a { font-weight:600 }
+.sr-only { position:absolute; height:1px; width:1px; padding:0; margin:-1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; border:0 }
+.skip:focus { position:fixed; top:10px; left:10px; background:white; z-index:30; width:auto; height:auto; padding:12px; clip-path:none }
+main:focus { outline:none }
+</style>
+<style>
+/* Sequence diagrams: time runs down; arrows join real prover modules and boundaries. */
+.flow-picker { gap:8px; flex-shrink:0 }
+.picker { position:relative; display:flex; align-items:center; gap:11px; font-size:14px; font-weight:600; color:var(--muted) }
+.picker select { font-weight:600; background:var(--surface); color:var(--cobalt); padding:11px 36px 11px 14px; appearance:none; border:1px solid var(--line); border-radius:9px; min-width:215px }
+.picker .ico { width:16px; position:absolute; right:12px; pointer-events:none; color:var(--cobalt) }
+.flow-menu { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:18px }
+.flow-menu a { border-radius:7px; padding:8px 11px; font-size:14px; line-height:1.3; color:var(--body); text-decoration:none; font-weight:550 }
+.flow-menu a[aria-current] { background:var(--cobalt); color:white }
+.flow-menu a:not([aria-current]):hover { background:var(--ice) }
+.chart { --cols:4; --label-width:33%; position:relative; min-width:0 }
+.chart-head,.row { display:grid; grid-template-columns:var(--label-width) 1fr; align-items:stretch; position:relative; color:var(--ink); width:100%; text-align:left }
+.chart-head { padding-bottom:11px; align-items:end; font-size:14px; font-weight:600; line-height:1.23 }
+.chart-head>span { padding:0 0 2px 12px; color:var(--muted) }
+.people,.tracks { display:grid; grid-template-columns:repeat(var(--cols),minmax(0,1fr)); position:relative }
+.actor { display:grid; place-items:center; align-content:end; gap:6px; font-size:13.5px; text-align:center; padding:0 2px; color:var(--cobalt) }
+.actor.untrusted { color:var(--amber) }
+.actor.gate { color:var(--teal) }
+.actor.user { color:var(--ink) }
+.actor .ico { width:22px; height:22px }
+.actor .alias { display:none }
+.row { min-height:clamp(46px,5.6vh,57px); border-top:1px solid #dde4ee; line-height:1.27 }
+.row:last-child { border-bottom:1px solid #dde4ee }
+button.row:hover { background:var(--tint) }
+button.row[aria-pressed=true] { background:var(--ice); box-shadow:inset 3px 0 var(--cobalt); font-weight:650; color:var(--cobalt) }
+.row-text { display:flex; align-items:center; gap:10px; font-size:14px; padding:8px 4px 8px 12px }
+.number { font-family:var(--type); font-variant-numeric:tabular-nums; font-size:13px; font-weight:650; align-items:center; justify-content:center; display:inline-flex; border-radius:100%; height:24px; width:24px; flex:none; border:1px solid var(--line); color:var(--cobalt); background:var(--surface) }
+.row[aria-pressed=true] .number { background:var(--cobalt); border-color:var(--cobalt); color:white }
+.tracks i { width:1px; height:100%; border-left:1px dashed #8a9db4; justify-self:center }
+.arrow { display:flex; position:absolute; height:16px; top:calc(50% - 8px); color:var(--cobalt); align-items:center }
+.arrow.back { color:var(--teal); transform:rotate(180deg) }
+.arrow::before { content:""; position:absolute; width:8px; height:8px; border-radius:50%; background:currentColor; left:-4px }
+.arrow::after { content:""; position:absolute; width:0; height:0; border-left:10px solid currentColor; border-top:6px solid transparent; border-bottom:6px solid transparent; right:0 }
+.arrow b { display:block; width:calc(100% - 4px); background:currentColor; height:2px }
+.row[aria-pressed=true] .arrow b { height:3px }
+.chart-foot { display:flex; gap:12px; align-items:center; font-size:13.5px; margin-top:16px; color:var(--muted); justify-content:space-between }
+.flow-side { gap:16px }
+.step-heading { justify-content:space-between; gap:12px; color:var(--cobalt); font-size:14px; font-weight:600 }
+.ctl-group { gap:8px }
+.ctl-group button { padding:9px 11px; height:43px; min-width:43px; font-size:14px }
+.ctl-group button .ico { width:20px; height:20px }
+.ctl-group .play { flex-grow:1 }
+.progress { height:4px; border-radius:8px; background:#c5d6ec; overflow:hidden }
+.progress i { display:block; background:var(--accent); height:100% }
+.pair { display:flex; align-items:center; gap:9px; font-size:14px; font-weight:650; color:var(--cobalt); line-height:1.3 }
+.pair .ico { width:17px }
+#step-info { display:flex; flex:1; flex-direction:column }
+#step-info .info-body { flex:1 }
+.disclosure { margin:18px auto 0; border:1px solid var(--rule); background:var(--surface); border-radius:12px }
+.disclosure summary { list-style:none; color:var(--cobalt); display:flex; align-items:center; justify-content:space-between; padding:17px 21px; font-weight:600; font-size:15px }
+.disclosure summary::-webkit-details-marker { display:none }
+.disclosure[open] summary .ico { transform:rotate(180deg) }
+.script-list { padding:0 25px 5px; list-style:none }
+.script-list li { display:flex; gap:14px; border-top:1px solid var(--rule); padding:15px 0 }
+.script-list strong { font-size:15px }
+.script-list p { font-size:15px; max-width:82ch; margin-top:4px }
+.journey-links { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; margin:24px 0 0 }
+.journey-links a { display:flex; align-items:center; gap:6px; text-decoration:none; font-size:15px; font-weight:600 }
+.journey-links a:hover { text-decoration:underline }
+.journey-links .ico { width:17px }
+
+/* Proof lifecycle state map: center column is the normal proof path; left stops fail closed; right handles measures, replay and targets. */
+.state-map { --gap:16px; display:grid; grid-template-columns:1fr 1.16fr 1fr; grid-template-rows:repeat(8,54px); gap:var(--gap) 0; position:relative; margin:0 auto; max-width:850px }
+.state-map::before { content:""; position:absolute; width:1.5px; background:var(--wire); left:50%; top:24px; bottom:24px }
+.state { position:relative; display:flex; padding:4px 9px; background:var(--surface); flex-direction:column; justify-content:center; text-align:center; align-items:center; border:1px solid var(--line); font-size:15px; font-weight:650; border-radius:9px; color:var(--ink); line-height:1.2; align-self:stretch }
+.state small { color:var(--muted); font-size:12px; font-weight:500; margin-top:2px }
+.state.central { margin-inline:6% }
+.state.central:not(.end)::after { content:""; position:absolute; bottom:calc(-1 * var(--gap)); border:5px solid transparent; border-top:6px solid var(--wire); border-bottom:0; height:0; width:0; left:calc(50% - 4.5px) }
+.state.conditional { background:var(--amber-bg); border:1.4px dashed var(--amber-line); color:var(--amber) }
+.state.exception { background:var(--crimson-bg); border-color:var(--crimson-line); color:var(--crimson) }
+.state.recover { border-color:var(--teal-line); background:var(--teal-bg); color:var(--teal) }
+.state.end { background:var(--teal-bg); border-color:var(--teal); color:var(--teal) }
+.state.left { margin-right:16% }
+.state.right { margin-left:16% }
+.state.right::before,.state.left:not(.standalone)::before { position:absolute; content:""; width:27.4%; height:0; border-top:1.5px dashed var(--wire); top:50% }
+.state.right::before { right:100% }
+.state.left::before { left:100% }
+.state.right::after,.state.left:not(.standalone)::after,.turn::before { position:absolute; content:""; top:calc(50% - 4px); border:5px solid transparent }
+.state.right::after { right:100%; border-left:7px solid var(--wire); border-right:none }
+.state.left:not(.standalone)::after { left:100%; border-right:7px solid var(--wire); border-left:none }
+.turn { position:relative; margin-left:-6.78%; width:65%; height:calc(50% + var(--gap)); border-right:1.5px dashed var(--wire); align-self:start; pointer-events:none; color:var(--muted) }
+.turn.up { top:50%; border-top:1.5px dashed var(--wire); border-top-right-radius:7px }
+.turn.down { top:calc(-1 * var(--gap)); border-bottom:1.5px dashed var(--wire); border-bottom-right-radius:7px }
+.turn::before { left:0; border-right:7px solid var(--wire); border-left:none }
+.turn.up::before { top:-5.5px }
+.turn.down::before { top:auto; bottom:-5.5px }
+.turn span { position:absolute; right:7px; font-size:12.5px; line-height:1.3; font-weight:550 }
+.turn.up span { bottom:calc(100% + 5px) }
+.turn.down span { top:calc(100% + 5px) }
+#component-info { display:flex; flex:1; flex-direction:column }
+#component-info .info-body { flex:1; height:auto }
+.state:hover { box-shadow:0 0 0 2px var(--ice); border-color:var(--cobalt) }
+.state[aria-pressed=true] { color:white; background:var(--cobalt); border-color:var(--cobalt); box-shadow:0 0 0 3px var(--ice) }
+.state[aria-pressed=true] small { color:#dcecff }
+.state-label { display:flex; flex-direction:column; justify-content:center; font-size:12.5px; color:var(--muted); text-align:center; text-wrap:balance; align-self:center; line-height:1.35; padding:0 7px; position:relative }
+.stage-guide { display:grid; gap:10px; font-size:15px; margin-top:20px; grid-template-columns:1fr 1fr }
+.stage-guide p { padding:13px 18px; border-left:2px solid var(--cobalt); background:var(--surface); border-radius:0 10px 10px 0 }
+.stage-guide p:last-child { border-color:var(--teal) }
+.stage-code { color:var(--cobalt); font-size:13.5px; font-weight:600; margin-top:-4px }
+
+.ref { display:grid; grid-template-columns:1fr 1fr; gap:36px; padding:28px; border:1px solid var(--rule); background:var(--surface); border-radius:var(--radius) }
+.ref + .ref { margin-top:20px }
+.ref h2 { font-size:24px; margin-bottom:13px }
+.ref dl>div { border-top:1px solid var(--rule); padding:13px 0 }
+.ref dt { font-weight:650; font-size:15.5px; color:var(--cobalt) }
+.ref dd { margin-top:4px; font-size:14.5px; line-height:1.48 }
+.ref code { font-size:12.5px; color:var(--cobalt) }
+.ref .paths { margin-top:7px }
+.ref .paths code { display:inline-block; margin-right:12px }
+.routes { display:flex; flex-wrap:wrap; gap:10px; padding-top:12px; align-items:center }
+.routes a { text-decoration:none; background:var(--tint); border:1px solid #a6bad4; border-radius:7px; padding:10px 12px; font-size:14px; font-weight:550 }
+.routes a:hover { border-color:var(--cobalt); text-decoration:underline }
+dialog { background:var(--tint); border:0; width:min(460px,calc(100% - 24px)); color:var(--ink); padding:22px; margin:auto; border-radius:18px; max-height:88dvh; box-shadow:0 20px 62px #121d2b45 }
+dialog::backdrop { background:#0c1724cf }
+.dialog-header { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; color:var(--cobalt); font-size:14px; font-weight:600 }
+.dialog-header button { width:44px; height:44px }
+dialog .info-title { display:none }
+dialog .info-body { height:auto }
+body:has(dialog[open]) { overflow:hidden }
+</style>
+<style>
+.picker.mobile { display:none }
+@media(max-width:1170px) {
+  .bar,.wrap { padding-inline:24px }
+  .bar { gap:16px }
+  .brand small { display:none }
+  .map-grid,.crossing { --wire-width:40px }
+  .part { min-height:112px; padding-inline:5px }
+  .connector:not(.vertical) span { display:none }
+  .info-body h2 { font-size:25px }
+  .chart { --label-width:35% }
+  .row-text { padding-left:7px; gap:6px; font-size:13.5px }
+  .actor { font-size:13px }
+  .sequence .actor .alias { display:block }
+  .sequence .actor .full { display:none }
+  .flow-menu { gap:4px }
+  .flow-menu a { padding-inline:8px; font-size:13px }
+  .tcb-heading { font-size:14px }
+  .side { padding:22px }
+}
+@media(max-width:970px) {
+  .frame { grid-template-columns:1fr }
+  .side { border:0; border-top:1px solid var(--rule); border-radius:0 0 var(--radius) var(--radius) }
+  .aside-selection { display:none }
+  .map-grid,.crossing { --wire-width:clamp(28px,7vw,62px) }
+  .part { min-height:108px }
+  .part b { font-size:15.5px }
+  .hint { font-size:13px }
+  .info-tail { padding-top:0 }
+  .flow-side { display:grid; gap:12px; grid-template-columns:1fr auto; grid-template-areas:"counter controls" "progress progress" "details details"; padding-top:16px }
+  .step-heading { grid-area:counter }
+  .ctl-group { grid-area:controls }
+  .progress { grid-area:progress }
+  #step-info { grid-area:details }
+  .flow-side .info-body { gap:9px }
+  .flow-side .info-body h2 { font-size:22px }
+  .flow-side .paths code { display:inline-block; margin-right:12px }
+  .nav { gap:17px }
+  .nav a { font-size:14px }
+  .bar { min-height:68px }
+  .brand { font-size:22px }
+  .print span { display:none }
+  .print { padding-inline:12px }
+  .intro .edition { display:none }
+  .intro { padding-top:22px; padding-bottom:18px }
+  .intro p { font-size:15.5px }
+  .picker.mobile { display:flex }
+  .flow-menu { display:none }
+  .ref { gap:20px }
+  .row { min-height:45px }
+  .chart { --label-width:36% }
+}
+@media(max-width:730px) {
+  .bar,.wrap { padding-inline:16px }
+  .bar { flex-wrap:wrap; padding-top:10px; gap:6px 12px }
+  .mark { width:31px; height:31px }
+  .brand { font-size:21px; gap:7px }
+  .brand small { display:inline; font-size:13px; padding-left:9px }
+  .nav { order:3; flex-basis:100%; justify-content:space-between; gap:8px; overflow-x:auto }
+  .nav a { font-size:14px; min-height:45px }
+  .print { min-width:43px; min-height:41px }
+  .intro { align-items:stretch; flex-direction:column; gap:14px }
+  .intro p { font-size:15px; margin-top:6px }
+  h1 { font-size:clamp(28px,6.4vw,34px) }
+  .figure { padding:18px 14px }
+  .map-top { gap:6px; margin-bottom:14px }
+  .hint { font-size:12.5px; text-align:right; line-height:1.32; flex-shrink:1 }
+  .hint .ico { display:none }
+  .area-title { font-size:14px; gap:6px }
+  .area-title .ico { width:16px }
+  .part { min-height:98px; border-radius:9px }
+  .part b { font-size:14px }
+  .part small { display:none }
+  .part .ico { width:22px; height:22px }
+  .vertical { height:52px }
+  .vertical span,.branch-label { font-size:12px }
+  .map-grid,.crossing { --wire-width:clamp(18px,5vw,38px) }
+  .crossing { height:102px }
+  .branch-label { padding:3px 4px; font-size:11.5px }
+  .tcb-heading { font-size:12.5px; margin-bottom:6px; white-space:normal; text-align:center }
+  .vertical span { font-size:11.5px; white-space:normal; max-width:42% }
+  .map-top { flex-wrap:wrap }
+  .footer { flex-direction:column; text-align:center; font-size:12px; gap:6px }
+  .map-bottom { font-size:14px; flex-direction:column; align-items:center; gap:7px; margin-top:14px }
+  .map-bottom a { display:flex; width:100%; justify-content:center; background:var(--cobalt); color:white; text-decoration:none; border-radius:9px; padding:12px }
+  .map-bottom span { display:none }
+  .picker { gap:12px }
+  .picker select { min-width:0; flex:1 }
+  .chart { --label-width:40% }
+  .row-text { font-size:13px; line-height:1.25; padding:5px 4px; gap:6px }
+  .row { min-height:46px }
+  .number { width:21px; height:21px; font-size:12px }
+  .chart-head { padding-bottom:10px }
+  .chart-head>span { font-size:13px; padding-left:5px }
+  .actor { font-size:12px; gap:5px }
+  .actor .ico { width:18px; height:18px }
+  .chart-foot { font-size:12px; gap:5px; margin-top:12px }
+  .chart-foot .key { display:none }
+  .flow-side { padding:15px }
+  .flow-side .info-body p { font-size:15px }
+  .flow-side .info-body .fact { font-size:14px }
+  .ctl-group { gap:6px }
+  .ctl-group button { padding:9px }
+  .ctl-group .play { min-width:88px }
+  .ref,.stage-guide,.elm-showcase { grid-template-columns:1fr }
+  .elm-panel { padding:16px 14px }
+  .ref { padding:18px 15px }
+  .ref h2 { font-size:22px }
+  .ref dl>div { padding:11px 0 }
+  .state-map { grid-template-rows:repeat(8,62px); --gap:14px }
+  .state { font-size:13px; padding-inline:3px }
+  .state small,.state-label { font-size:11.5px }
+  .stage-guide p { font-size:14px }
+  .state-label { padding:0 2px }
+  .disclosure summary { padding:15px; font-size:14px }
+  .script-list { padding-inline:14px }
+  .script-list li { gap:9px }
+  .script-list strong,.script-list p { font-size:14px }
+}
+@media(max-width:500px) {
+  .wrap,.bar { padding-inline:12px }
+  .nav a { font-size:13px }
+  .figure { padding:14px 10px }
+  .part { min-height:90px; padding:8px 3px; text-wrap:balance }
+  .part b { font-size:13px }
+  .area-title { font-size:13px }
+  .tcb-heading { font-size:12px }
+  .tcb-heading .ico { display:none }
+  .map-top .hint { max-width:44% }
+  .state-map { grid-template-columns:1fr 1.2fr 1fr }
+  .turn span,.state-map .state-label { font-size:11px }
+  .chart { --label-width:43% }
+  .actor { font-size:11.5px; padding:0 }
+  .actor .ico { width:16px; height:16px }
+  .row-text { font-size:12.5px }
+  .flow-side { padding-inline:13px }
+  .chart .number { height:19px; width:19px; font-size:11.5px }
+  .journey-links a { font-size:13px }
+}
+@media screen and (min-width:971px) and (max-height:890px) {
+  .bar { min-height:64px }
+  .intro { padding:20px 0 16px }
+  h1 { font-size:37px }
+  .intro p { font-size:15.5px; line-height:1.42; margin-top:6px; max-width:88ch }
+  .figure { padding:18px 22px }
+  .map-top { margin-bottom:13px }
+  .part { min-height:86px; padding-block:10px }
+  .part .ico { height:22px; width:22px; margin-bottom:4px }
+  .part small { font-size:12.5px }
+  .vertical { height:46px }
+  .crossing { height:88px }
+  .tcb-heading { margin-bottom:6px }
+  .map-bottom,.chart-foot { margin-top:12px }
+  .side { padding:22px }
+  .info-title { margin-bottom:14px }
+  .info-body { gap:11px }
+  .info-body p { font-size:14.5px; line-height:1.46 }
+  .info-body .fact { font-size:13.5px }
+  .info-tail { gap:12px }
+  .flow-menu { margin-bottom:13px }
+  .flow-side { gap:12px }
+  .state-map { grid-template-rows:repeat(8,48px); --gap:12px }
+  .row { min-height:43px }
+  .footer { padding:12px 0 15px }
+}
+@media(prefers-reduced-motion:no-preference) {
+  .part,.state,.link,.control { transition:color .15s,background-color .15s,border-color .15s,box-shadow .15s }
+  .progress i { transition:width .25s ease-in-out }
+  .row[aria-pressed=true] .arrow b { animation:travel .24s ease-out; transform-origin:left }
+  @keyframes travel { from { transform:scaleX(0) } to { transform:scaleX(1) } }
+}
+</style>
+<style>
+@page { size:A4 landscape; margin:0 }
+@media print {
+  * { print-color-adjust:exact; -webkit-print-color-adjust:exact; animation:none!important; transition:none!important }
+  body { font-size:14px; background:white }
+  body > :not(#printdoc) { display:none!important }
+  #printdoc { display:block!important }
+  .sheet { background:var(--surface); height:209.5mm; padding:7mm 10mm 6.5mm; display:flex; flex-direction:column; break-after:page; break-inside:avoid; gap:9px }
+  .sheet:last-child { break-after:auto }
+  .print-head,.print-foot { justify-content:space-between; color:var(--muted); font-size:12.5px; min-height:26px; gap:18px }
+  .print-head { padding-bottom:9px; border-bottom:1px solid var(--rule) }
+  .print-head .brand { font-size:21px; gap:7px }
+  .print-head .mark { height:26px; width:26px }
+  .print-foot { margin-top:auto; padding-top:8px; border-top:1px solid var(--rule); font-size:12px }
+  .print-foot a,.print-head a { text-decoration:none }
+  .print-foot a { font-weight:650 }
+  .sheet h1 { font-size:32px }
+  .sheet h2 { font-size:22px }
+  .sheet .print-caption p { font-size:15px; margin-top:4px; max-width:118ch; line-height:1.34 }
+  .print-cols { display:grid; grid-template-columns:1.75fr 1fr; align-items:stretch; gap:22px }
+  .print-cols .figure { padding:13px 16px; border:1px solid var(--rule); border-radius:12px }
+  .sheet .map-grid,.sheet .crossing { --wire-width:40px }
+  .sheet .part { min-height:82px; padding:8px 4px; color:var(--ink) }
+  .sheet .part .ico { width:20px; height:20px; margin-bottom:2px }
+  .sheet .part b { font-size:14px }
+  .sheet .part small { font-size:11.5px }
+  .sheet .connector:not(.vertical) span,.sheet .map-top .hint,.sheet .map-bottom,.sheet .chart-foot { display:none }
+  .sheet .map-top { margin-bottom:10px }
+  .sheet .vertical { height:42px }
+  .sheet .crossing { height:82px }
+  .sheet .branch-label { font-size:11.5px }
+  .sheet .tcb-heading { font-size:13px; margin-bottom:5px }
+  .index { border-radius:12px; background:var(--tint); padding:18px 20px; display:flex; flex-direction:column; gap:4px }
+  .index h2 { margin-bottom:8px }
+  .index a { display:flex; justify-content:space-between; align-items:center; font-size:13.5px; text-decoration:none; border-bottom:1px solid var(--rule); padding:4.6px 0; font-weight:600 }
+  .index a:last-of-type { border-bottom:none }
+  .index p { margin-top:auto; font-size:13px }
+  .print-flow { grid-template-columns:1.28fr 1fr; gap:20px }
+  .print-flow .chart { --label-width:35% }
+  .print-flow .actor { font-size:11px; padding:0 3px; line-height:1.15 }
+  .print-flow .actor .ico { width:18px; height:18px }
+  .print-flow .row { min-height:42px; break-inside:avoid }
+  .print-flow .row-text { font-size:12.5px; padding:5px 3px 5px 5px; gap:7px }
+  .print-flow .row:nth-child(even) { background:#f2f6fb }
+  .print-flow .number { width:19px; height:19px; font-size:11.5px }
+  .print-flow .row .arrow b { height:2px }
+  .print-flow .steps { display:grid; gap:4.5px; align-content:start }
+  .print-flow .steps h2 { margin-bottom:4px }
+  .print-flow .steps p { font-size:13px; line-height:1.28; text-wrap:wrap }
+  .print-flow .steps b { color:var(--cobalt) }
+  .sheet .callout { background:var(--tint); color:var(--cobalt); font-size:13px; line-height:1.35; padding:8px 12px; border-left:3px solid var(--accent) }
+  .sheet .sources { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 13px; line-height:1.42 }
+  .sheet .sources code { font-size:11.5px; color:var(--muted) }
+  .sheet .ref { border:none; padding:0; gap:26px }
+  .sheet .ref h2 { font-size:19.5px; margin-bottom:7px }
+  .sheet .ref dl>div { padding:5.5px 0 }
+  .sheet .ref .paths { margin-top:3px; line-height:1.3 }
+  .sheet .ref .paths code { display:inline-block; font-size:11px }
+  .sheet .ref dt { font-size:13.8px }
+  .sheet .ref dd { font-size:12.6px; line-height:1.31 }
+  .sheet .state-map { grid-template-rows:repeat(8,43px); --gap:10px }
+  .sheet .state-label { font-size:11.5px }
+  .sheet .state { font-size:13.5px }
+  .sheet .state small { font-size:11px }
+  .sheet .stage-guide { display:none }
+  .sheet .stage-notes { display:grid; gap:12px; align-content:start }
+  .sheet .stage-notes p { font-size:13.5px; line-height:1.42 }
+  .sheet .stage-notes b { display:block; margin-bottom:2px; color:var(--cobalt) }
+  .sheet .map-top .area-title { font-size:14.5px }
+  .sheet .state-map .state.central:not(.end)::after { bottom:-10px }
+  #sheet-lifecycle .figure { padding:11px 14px }
+  #sheet-lifecycle .map-top { margin-bottom:8px }
+  #sheet-map { gap:11px }
+  .sheet .elm-showcase { margin-top:0; gap:14px }
+  .sheet .elm-panel { padding:12px 14px; gap:7px; border-radius:12px }
+  .sheet .elm-panel h2 { font-size:17px }
+  .sheet .elm-panel p { font-size:12.5px; line-height:1.34 }
+  .sheet pre.elm { padding:8px 10px; font-size:10.8px; line-height:1.42; overflow:hidden }
+  .sheet .elm-head { padding:5px 10px; font-size:11px }
+}
+</style>
+</head>
+<body>
+<a class="sr-only skip" href="#main">Skip to content</a>
+<header class="mast">
+  <div class="bar">
+    <a class="brand" href="#map"><span id="brand-symbol"></span>elm-prove <small>Prover architecture</small></a>
+    <nav class="nav" aria-label="Sections">
+      <a href="#map">System map</a>
+      <a href="#flow/check">Interactions</a>
+      <a href="#lifecycle">Proof lifecycle</a>
+      <a href="#reference">Reference</a>
+    </nav>
+    <button class="control print" id="print" aria-label="Print guide" title="Print full guide"></button>
+  </div>
+</header>
+<main class="wrap" id="main" tabindex="-1">
+  <noscript><h1>elm-prove architecture</h1><p>elm-prove verifies ordinary Elm code using zero-syntax Proof combinators, untrusted certificate search, a self-verified certificate checker (CheckProof.acceptSound), and an opaque LCF kernel across Exact, JavaScript, and Eco Native integer semantics. Open the companion PDF if JavaScript is disabled.</p></noscript>
+</main>
+<footer class="wrap">
+  <div class="footer"><span>elm-prove v0.1.0 &nbsp;|&nbsp; Source snapshot <code>e8d90ff</code></span><span>Elm 0.19.2 &nbsp;|&nbsp; LCF kernel (8,523 TCB lines) &nbsp;|&nbsp; <a href="#reference">Terms and source files</a></span></div>
+</footer>
+<dialog id="detail" aria-labelledby="detail-heading">
+  <div class="dialog-header"><span>System map</span><button class="control" id="close" aria-label="Close details" autofocus></button></div>
+  <div id="dialog-content"></div>
+</dialog>
+<div id="printdoc"></div>
+<script>
+"use strict";
+// Offline reading aid for elm-prove. Its only inputs are the verified repository
+// facts below and local hash navigation. It performs no network or file access.
+const byId = id => document.getElementById(id);
+const main = byId("main");
+const dialog = byId("detail");
+const narrow = matchMedia("(max-width: 970px)");
+const svg = (inside, cls = "ico", box = "0 0 24 24") =>
+  `<svg class="${cls}" aria-hidden="true" viewBox="${box}">${inside}</svg>`;
+
+const shapes = {
+  cli:'<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m7 9 3 3-3 3m5 0h5"/>',
+  frontend:'<path d="M5 4h10l4 4v12H5z"/><path d="M15 4v4h4M8 12h8M8 16h6"/>',
+  tactics:'<circle cx="11" cy="11" r="6"/><path d="m20 20-4.35-4.35M11 8v6M8 11h6"/>',
+  checker:'<path d="M12 2l8 3.2V11q0 6.8-8 11Q4 17.8 4 11V5.2z"/><path d="m8.5 11.8 2.4 2.4 4.8-5.1"/>',
+  gate:'<rect x="4" y="10" width="16" height="11" rx="2.5"/><path d="M7.5 10V7.2a4.5 4.5 0 0 1 9 0V10"/><circle cx="12" cy="15.5" r="1.4"/>',
+  self:'<path d="M4 12a8 8 0 0 1 13.7-5.6L20 4v5.5h-5.5l2.2-2.2A5.8 5.8 0 1 0 17.8 14"/>',
+  kernel:'<polygon points="12 2 21 7 21 17 12 22 3 17 3 7"/><path d="M12 2v20M3 7l9 5 9-5"/>',
+  semantics:'<path d="M4 7h16M4 12h10M4 17h16"/><circle cx="18" cy="12" r="2.2"/>',
+  typing:'<path d="M4 5h16M12 5v14M7 19h10"/>',
+  user:'<circle cx="12" cy="7" r="4"/><path d="M4 21v-1a8 6 0 0 1 16 0v1"/>',
+  fs:'<path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h4l2 2.5h7A2.5 2.5 0 0 1 21 9v8.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/>',
+  target:'<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/>',
+  bundle:'<path d="M4 7V3h16v4M3 10h18l1 4v6H2v-6zM2 14h6l1.5 2.5h5L16 14h6"/>',
+  test:'<path d="M9 3h6M10 3v5.5L4.5 18a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 8.5V3"/>',
+  shield:'<path d="M12 2l8 3.2V11q0 6.8-8 11Q4 17.8 4 11V5.2z"/>',
+  unlock:'<rect x="4" y="10" width="16" height="11" rx="2.5"/><path d="M7.5 10V7.2a4.5 4.5 0 0 1 8.5-2"/>',
+  right:'<path d="M4 12h16m-6-6 6 6-6 6"/>', left:'<path d="M20 12H4m6-6-6 6 6 6"/>',
+  down:'<path d="m6 9 6 6 6-6"/>', close:'<path d="M6 6l12 12M6 18 18 6"/>',
+  print:'<path d="M6 8V3h12v5M6 17H2v-7q0-2 2-2h16q2 0 2 2v7h-4M6 14h12v7H6zM18 11h1"/>',
+  play:'<path d="M7 4v16l13-8z" fill="currentColor"/>', pause:'<path d="M8 5v14M16 5v14" stroke-width="3.8"/>',
+  again:'<path d="M3 4v6h6M3 10a9 9 0 1 1 1 7"/>',
+  pointer:'<path d="M5 3l15 9-7 1-4 7z"/>'
+};
+const icon = name => svg(shapes[name]);
+
+// Architectural tangram / proof-lattice mark, rendered as a crisp header emblem
+// and a subtle geometric seal behind the inspection drawer.
+function emblem(seal = false) {
+  if (!seal) {
+    return svg(
+      '<polygon points="0,-42 38,-20 38,20 0,42 -38,20 -38,-20" fill="none" stroke="currentColor" stroke-width="6.5" stroke-linejoin="round"/>' +
+      '<path d="M0,-42 L0,42 M-38,-20 L0,2 L38,-20 M-20,10 L0,-2 L20,10" fill="none" stroke="currentColor" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+      '<rect x="-7" y="13" width="14" height="14" fill="currentColor"/>',
+      "mark", "-50 -50 100 100"
+    );
+  }
+  const rings = [44, 34, 24, 14].map(r => {
+    const pts = Array.from({ length: 6 }, (_, i) => {
+      const a = (Math.PI / 3) * i - Math.PI / 2;
+      return `${(r * Math.cos(a)).toFixed(1)},${(r * Math.sin(a)).toFixed(1)}`;
+    }).join(" ");
+    return `<polygon points="${pts}" fill="none" stroke="currentColor" stroke-width=".9"/>`;
+  }).join("");
+  const spokes = Array.from({ length: 6 }, (_, i) => {
+    const a = (Math.PI / 3) * i - Math.PI / 2;
+    return `<line x1="0" y1="0" x2="${(44 * Math.cos(a)).toFixed(1)}" y2="${(44 * Math.sin(a)).toFixed(1)}" stroke="currentColor" stroke-width=".8"/>`;
+  }).join("");
+  return svg(rings + spokes + '<rect x="-5" y="-5" width="10" height="10" fill="currentColor" opacity=".45"/>', "seal", "-50 -50 100 100");
+}
+const mark = emblem(false), seal = emblem(true);
+byId("brand-symbol").innerHTML = mark;
+byId("print").innerHTML = icon("print") + "<span>Print guide</span>";
+byId("print").onclick = () => window.print();
+byId("close").innerHTML = icon("close");
+byId("close").onclick = () => dialog.close();
+
+const sourceList = (paths, label = "In the repository") =>
+  `<div class="paths">${label ? `<b>${label}</b>` : ""}${paths.map(path => `<code>${path}</code>`).join("")}</div>`;
+const title = (heading, lead, aside = "") =>
+  `<div class="intro"><div><h1>${heading}</h1><p>${lead}</p></div>${aside}</div>`;
+const link = (href, text) => `<a href="#${href}" class="link fill">${text}${icon("right")}</a>`;
+
+// Minimal single-pass Elm lexer for clean syntax coloring with zero dependencies.
+const elmKeywords = new Set([
+  "module","exposing","import","as","type","alias","case","of",
+  "if","then","else","let","in","port","where"
+]);
+const escHtml = s => s.replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" })[c]);
+function highlightElm(code) {
+  const token = /(\{-[\s\S]*?-\}|--[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*\b|\b[a-z_][A-Za-z0-9_]*\b|->|<-|\|>|<\||==|\/=|<=|>=|\+\+|::|[:=|\\+\-*<>])/g;
+  return code.split("\n").map(line => {
+    const defMatch = /^([a-z][A-Za-z0-9_]*)(\s*:|\s+[a-z_(])/.exec(line);
+    const defName = defMatch && !elmKeywords.has(defMatch[1]) ? defMatch[1] : null;
+    let firstToken = true;
+    return line.replace(token, (m, _g, offset) => {
+      const safe = escHtml(m);
+      if (m.startsWith("--") || m.startsWith("{-")) return `<span class="cmt">${safe}</span>`;
+      if (m.startsWith('"') || m.startsWith("'")) return `<span class="str">${safe}</span>`;
+      if (/^\d/.test(m)) return `<span class="num">${safe}</span>`;
+      if (elmKeywords.has(m)) return `<span class="kw">${safe}</span>`;
+      if (/^[A-Z]/.test(m)) return `<span class="ty">${safe}</span>`;
+      if (/^[a-z_]/.test(m)) {
+        if (firstToken && offset === 0 && m === defName) {
+          firstToken = false;
+          return `<span class="fn">${safe}</span>`;
+        }
+        firstToken = false;
+        return safe;
+      }
+      return `<span class="op">${safe}</span>`;
+    });
+  }).join("\n");
+}
+function elmBlock(code, caption = "", file = "") {
+  const head = (caption || file)
+    ? `<div class="elm-head"><span>${escHtml(caption || "Elm")}</span>${file ? `<code>${escHtml(file)}</code>` : ""}</div>`
+    : "";
+  return `<div class="elm-block">${head}<pre class="elm">${highlightElm(code.trim())}</pre></div>`;
+}
+
+const components = {
+  cli:{
+    title:"CLI & file shell", sub:"Reads files, saves bundles", label:"Untrusted boundary", tone:"amber",
+    body:"A tiny Node wrapper only reads and writes files. Elm decides what files to load, checks that text and JSON are well-formed, prints the summary, and refuses to clobber your source code.",
+    fact:"Safe writes", example:"Proof bundles are written to a private temporary file and swapped into place atomically, so a failed run never corrupts an older bundle.",
+    files:["bin/elm-prove.js","src/Prover/Cli.elm","src/Prover/Input.elm","src/Prover/Main.elm"],
+    elm:`type Step\n    = Exit Bool String\n    | Error String\n    | Request String String E.Value\n        (Result Failure E.Value -> Step)`,
+    target:"flow/cli", cta:"See how files are read and saved"
+  },
+  frontend:{
+    title:"Parser & lowering", sub:"Turns Elm into simple terms", label:"Untrusted frontend", tone:"amber",
+    body:"Reads ordinary Elm modules, figures out which import each name refers to, translates high-level syntax into a smaller core expression language, and pulls out the exact statements you asked to prove.",
+    fact:"Plain Elm files", example:"Proofs use regular Elm functions from the Proof package. Stock elm make compiles them as-is, and production apps never import them.",
+    files:["src/Prover/Resolve.elm","src/Prover/Lower.elm","src/Prover/Goal.elm","src/Prover/Obligations.elm"],
+    elm:`roundTrip : a -> Stack a -> Proof\nroundTrip x s =\n    claim\n        (equal (Stack.pop (Stack.push x s))\n            (Just ( x, s ))\n        )\n        refl`,
+    target:"flow/check", cta:"Follow a full verification run"
+  },
+  tactics:{
+    title:"Tactic search", sub:"Finds a proof recipe", label:"Untrusted producer", tone:"amber",
+    body:"Tries to prove each claim using the hints you wrote: simplifying expressions, splitting cases, rewriting with earlier lemmas, running induction, or solving linear integer inequalities.",
+    fact:"Allowed to be wrong", example:"Tactics can fail to find a proof, or even have a bug, without breaking soundness. Their output is only a draft recipe that the kernel still has to check.",
+    files:["src/Prover/Prove.elm","src/Prover/Elaborate.elm","src/Prover/Search.elm","src/Prover/Rewrite.elm","src/Prover/Arithmetic.elm","src/Prover/Build.elm"],
+    elm:`appendEmpty : Stack a -> Proof\nappendEmpty s =\n    case s of\n        Empty ->\n            claim (equal (Stack.append Empty Empty) Empty) refl\n\n        Push x rest ->\n            claim (equal (Stack.append (Push x rest) Empty) (Push x rest))\n                (rewrite (appendEmpty rest) refl)`,
+    target:"flow/lcf", cta:"See how the trust gate works"
+  },
+  checker:{
+    title:"Certificate checker", sub:"Unpacks proof shortcuts", label:"Self-verified bridge", tone:"teal",
+    body:"Reads a compact proof recipe and expands high-level shortcuts, such as multi-step computation chains, into plain elementary logic steps for the kernel.",
+    fact:"Proves itself right", example:"One theorem proves that whenever this checker accepts a recipe, the unpacked elementary steps genuinely prove the claimed goal.",
+    files:["src/Prover/Check.elm","proofs/CheckProof.elm"],
+    elm:`acceptSound : Environment -> Formula -> Certificate -> Proof\nacceptSound prog goal cert =\n    claim\n        (implies (equal (Check.accept prog goal cert) True)\n            (equal (Spec.derives prog goal (expanded prog cert)) True)\n        )\n        (rewrite (expandedTrace prog cert)\n            (use (acceptFoldSound prog goal cert))\n        )`,
+    target:"flow/lcf", cta:"Trace certificate checking"
+  },
+  gate:{
+    title:"Verification gate", sub:"Stamps finished proofs", label:"Admission boundary", tone:"teal",
+    body:"The only place that turns a checked recipe into reusable proof evidence. It also runs each requested numeric target separately and separates real proofs from empty contract registrations.",
+    fact:"Replay trusts source only", example:"When replaying a saved bundle, the gate re-reads what needs proving from your Elm files. A saved file cannot swap in an easier claim.",
+    files:["src/Prover/Verification.elm","src/Prover/Targets.elm"],
+    elm:`type ProofResult\n    = Rejected Name Kind String String\n    | Registered Name String\n    | Verified ClosedProof`,
+    target:"flow/replay", cta:"Follow certificate replay"
+  },
+  self:{
+    title:"Bootstrap oracle", sub:"Pins 82 self-check claims", label:"Anti-circularity check", tone:"teal",
+    body:"Hard-codes the exact mathematical statements of all 82 self-check theorems inside the prover itself, separate from the proof files being verified.",
+    fact:"No self-grading homework", example:"If someone weakens the checker's soundness theorem to True = True, the pinned statement no longer matches and self-check fails.",
+    files:["src/Prover/Self.elm","proofs/CheckProof.elm","proofs/ElmProof.elm"],
+    elm:`-- Independently constructed in Self.elm\nacceptSignature : Sort\nrequirements : List ( String, Formula )`,
+    target:"flow/selfcheck", cta:"Trace self-verification"
+  },
+  kernel:{
+    title:"LCF inference kernel", sub:"32 basic logic rules", label:"Trusted computing base", tone:"cobalt",
+    body:"Holds the only secret constructor for a Theorem. Every proof step must pass one of 32 small logic rules: equality, case splits, induction, substitution, or integer axioms.",
+    fact:"Unforgeable by type", example:"Elm's module privacy keeps the Theorem type opaque. No parser, tactic, or JSON loader can fabricate a theorem without passing through these rules.",
+    files:["src/Prover/Spec.elm","src/Prover/Sites.elm"],
+    elm:`-- Opaque: only Spec.step constructs Theorem\nstep : Environment -> Rule -> List Theorem -> Maybe Theorem\nclosed : Formula -> Theorem -> Bool`,
+    target:"flow/termination", cta:"Follow the 3 proof passes"
+  },
+  semantics:{
+    title:"Evaluator & math rules", sub:"Runs Elm steps safely", label:"Trusted computing base", tone:"cobalt",
+    body:"Defines how Elm evaluates expressions strictly one step at a time, checks that arithmetic cannot silently overflow, and models three integer worlds: pure math, JavaScript, and 64-bit Eco.",
+    fact:"Real runtime math", example:"JavaScript math must stay inside 53-bit safe integers and 32-bit division; Eco wraps at 64 bits; Exact checks pure integers while rejecting concrete JS overflows.",
+    files:["src/Prover/Elm.elm","src/Prover/Numeric.elm","src/Prover/Int64.elm","src/Prover/Graph.elm"],
+    elm:`type Target\n    = Exact\n    | JavaScript\n    | EcoNative`,
+    target:"flow/targets", cta:"Compare the three targets"
+  },
+  typing:{
+    title:"Type & coverage checker", sub:"Checks types and cases", label:"Trusted computing base", tone:"cobalt",
+    body:"Re-checks every program, claim, and witness from scratch so ill-typed terms, missing pattern branches, invalid record fields, or impossible types can never smuggle in a contradiction.",
+    fact:"Bounded by design", example:"Stops pathological inputs from hanging the prover by placing hard work budgets on pattern exhaustiveness, type inhabitation, and nested let bindings.",
+    files:["src/Prover/Typing.elm","src/Prover/Coverage.elm"],
+    elm:`-- Rejects invalid witnesses & non-exhaustive cases\ncheck : Program -> List Pattern -> Result String Bool\ninhabited : Program -> Sort -> Bool`,
+    target:"flow/gates", cta:"See how tests guard the prover"
+  }
+};
+
+const mapLead = "Write proofs in ordinary Elm. Untrusted search finds a proof recipe, and a small locked kernel checks every step from scratch before calling anything proved.";
+
+function node(id, print) {
+  const c = components[id], tag = print ? "div" : "button";
+  return `<${tag} class="part" ${print ? "" : `data-part="${id}" aria-pressed="${id === "kernel"}"`}>
+    ${icon(id)}<b>${c.title}</b><small>${c.sub}</small></${tag}>`;
+}
+function wire(text, both = true) {
+  return `<div class="connector" aria-hidden="true"><span>${text}</span>
+    <svg viewBox="0 0 44 14" preserveAspectRatio="none" fill="none" stroke="currentColor" stroke-width="1.65">
+      <path class="${both ? "both" : "one-way"}" vector-effect="non-scaling-stroke" d="M2 7H42 M36 2l6 5-6 5${both ? " M8 2L2 7l6 5" : ""}"/>
+    </svg></div>`;
+}
+function systemMap(print = false) {
+  return `<div class="figure">
+    <div class="map-top">
+      <div class="area-title untrusted">${icon("unlock")}Untrusted surface &amp; search</div>
+      <span class="hint">${icon("pointer")}Select a part to inspect it</span>
+    </div>
+    <div class="map-grid untrusted-band">
+      ${node("cli", print)}${wire("Sources", false)}${node("frontend", print)}${wire("Goals", false)}${node("tactics", print)}
+      <div class="connector vertical" aria-hidden="true">
+        <span class="to-top">Verified report</span>
+        <svg viewBox="0 0 14 52" preserveAspectRatio="none" stroke="currentColor" stroke-width="1.65" fill="none">
+          <path d="M7 2v48M2 8l5-6 5 6M2 44l5 6 5-6"/>
+        </svg>
+        <span class="to-bot">Candidate certificate</span>
+      </div>
+    </div>
+    <div class="map-grid gate-band">
+      ${node("self", print)}${wire("82 pins", false)}${node("gate", print)}${wire("Accept")}${node("checker", print)}
+    </div>
+    <div class="crossing">
+      <svg class="branch" aria-hidden="true" viewBox="0 0 100 100" preserveAspectRatio="none" fill="none" stroke="currentColor" stroke-width="1.65" style="left:calc((100% - 2 * var(--wire-width)) / 6);width:calc((100% + var(--wire-width)) * 2 / 3)">
+        <path vector-effect="non-scaling-stroke" d="M44 2V15 Q44 21 42 21H2 Q0 21 0 27V98 M56 2V15 Q56 21 58 21H98 Q100 21 100 27V98"/>
+        <path vector-effect="non-scaling-stroke" d="M43 8L44 2 45 8M55 8L56 2 57 8M-1 92L0 98 1 92 M99 92L100 98 101 92"/>
+      </svg>
+      <span class="branch-label reads">Spec.step &amp; closed</span>
+      <span class="branch-label writes">Types &amp; coverage</span>
+      <div class="area-title trusted tcb-heading">${icon("shield")}Trusted Computing Base (8 modules, 8,523 lines)</div>
+    </div>
+    <div class="map-grid tcb-band">
+      ${node("kernel", print)}${wire("Reduce")}${node("semantics", print)}${wire("Check")}${node("typing", print)}
+    </div>
+    <div class="map-bottom">
+      <span>Enforced mechanically by <code>tests/Architecture.elm</code></span>
+      <a href="#flow/lcf">Trace how untrusted search becomes an opaque Spec.Theorem</a>
+    </div>
+  </div>`;
+}
+
+function componentInfo(id, mobile = false) {
+  const c = components[id];
+  return `<div class="info-title ${c.tone}">${icon(id)}${c.label}</div><div class="info-body">
+    <h2 ${mobile ? 'id="detail-heading"' : ""}>${c.title}</h2><p>${c.body}</p>
+    ${c.elm ? elmBlock(c.elm, "In Elm") : ""}
+    <p class="fact"><strong>${c.fact}</strong>${c.example}</p>
+    <div class="info-tail">${sourceList(c.files)}${link(c.target, c.cta)}</div></div>`;
+}
+const elmExamples = [
+  {
+    title:"Ordinary Elm code & proofs",
+    caption:"Regular functions compile with stock elm make; proofs live in separate modules.",
+    file:"examples/stack/proofs/StackProofs.elm",
+    code:`module StackProofs exposing (roundTrip, sizeAppend)
+
+import Proof exposing (Proof, claim, equal, omega, refl, rewrite)
+import Stack exposing (Stack(..))
+
+
+roundTrip : a -> Stack a -> Proof
+roundTrip x s =
+    claim (equal (Stack.pop (Stack.push x s)) (Just ( x, s ))) refl
+
+
+sizeAppend : Stack a -> Stack a -> Proof
+sizeAppend a b =
+    case a of
+        Empty ->
+            claim
+                (equal (Stack.size (Stack.append Empty b))
+                    (Stack.size Empty + Stack.size b)
+                )
+                omega
+
+        Push x rest ->
+            claim
+                (equal (Stack.size (Stack.append (Push x rest) b))
+                    (Stack.size (Push x rest) + Stack.size b)
+                )
+                (rewrite (sizeAppend rest b) omega)`
+  },
+  {
+    title:"Self-verified checker & contracts",
+    caption:"State machines, preconditions, termination measures, and the checker's own soundness proof.",
+    file:"examples/ledger/proofs/OperationLedgerProofs.elm + CheckProof.elm",
+    code:`-- Enum state machine (OperationLedgerProofs.elm)
+terminalStaysTerminal : Status -> Event -> Proof
+terminalStaysTerminal st ev =
+    when (OperationLedger.isTerminal st)
+        (claim (equal (OperationLedger.isTerminal
+            (OperationLedger.applyEvent ev st)) True) auto)
+
+
+-- Termination measure (MergeProofs.elm)
+weaveTerminates : List Int -> List Int -> Proof
+weaveTerminates xs ys =
+    terminatesBy (Merge.weave xs ys) (List.length xs + List.length ys)
+
+
+-- Universal checker soundness (proofs/CheckProof.elm)
+acceptSound : Environment -> Formula -> Certificate -> Proof
+acceptSound prog goal cert =
+    claim
+        (implies (equal (Check.accept prog goal cert) True)
+            (equal (Spec.derives prog goal
+                (Maybe.withDefault [] (Check.expandToSpec prog cert))) True)
+        )
+        (rewrite (expandedTrace prog cert)
+            (use (acceptFoldSound prog goal cert)))`
+  }
+];
+function elmShowcase() {
+  return `<section class="elm-showcase" aria-label="Elm proof examples">${elmExamples.map(ex => `
+    <article class="elm-panel">
+      <h2>${ex.title}</h2>
+      <p>${ex.caption}</p>
+      ${elmBlock(ex.code, "Elm 0.19.2", ex.file)}
+    </article>`).join("")}
+  </section>`;
+}
+function overview() {
+  return title("How elm-prove works", mapLead,
+    `<div class="edition"><strong>LCF Elm theorem prover</strong><span>Exact, JS &amp; Eco Native | 82 self-proofs</span></div>`) +
+    `<section class="frame" aria-label="Interactive system map">${systemMap()}
+      <aside class="side aside-selection" aria-live="polite" aria-atomic="true">${seal}<div id="component-info">${componentInfo("kernel")}</div></aside>
+    </section>${elmShowcase()}`;
+}
+
+const src = {
+  bin:"bin/elm-prove.js", cli:"src/Prover/Cli.elm", input:"src/Prover/Input.elm", main:"src/Prover/Main.elm",
+  targets:"src/Prover/Targets.elm", prove:"src/Prover/Prove.elm", resolve:"src/Prover/Resolve.elm",
+  lower:"src/Prover/Lower.elm", goal:"src/Prover/Goal.elm", obligations:"src/Prover/Obligations.elm",
+  elaborate:"src/Prover/Elaborate.elm", search:"src/Prover/Search.elm", rewrite:"src/Prover/Rewrite.elm",
+  arith:"src/Prover/Arithmetic.elm", build:"src/Prover/Build.elm", check:"src/Prover/Check.elm",
+  verify:"src/Prover/Verification.elm", self:"src/Prover/Self.elm", spec:"src/Prover/Spec.elm",
+  sites:"src/Prover/Sites.elm", elm:"src/Prover/Elm.elm", numeric:"src/Prover/Numeric.elm",
+  int64:"src/Prover/Int64.elm", typing:"src/Prover/Typing.elm", coverage:"src/Prover/Coverage.elm",
+  checkproof:"proofs/CheckProof.elm", runner:"tests/Runner.elm", arch:"tests/Architecture.elm",
+  probes:"tests/TargetProbes.elm", diff:"tests/Differential.elm", boot:"tests/Bootstrap.elm",
+  branch:"tests/BranchMutations.elm"
+};
+
+const actors = {
+  you:["Developer","You","user","user"],
+  node:["Node shell","Node","cli","untrusted"],
+  cli:["Prover.Cli","Cli","cli","untrusted"],
+  front:["Lower & Goal","Front","frontend","untrusted"],
+  tactic:["Tactics","Search","tactics","untrusted"],
+  gate:["Verification","Gate","gate","gate"],
+  check:["Check","Check","checker","gate"],
+  self:["Self oracle","Self","self","gate"],
+  spec:["Spec kernel","Spec","kernel"],
+  elm:["Elm & Numeric","Elm","semantics"],
+  typing:["Typing & Cov","Type","typing"],
+  fs:["Filesystem","Disk","fs","untrusted"],
+  runner:["Test Runner","Run","test","gate"],
+  arch:["Architecture","Arch","shield","gate"],
+  oracles:["elm / eco","Oracle","target"]
+};
+
+const flows = [
+  {
+    id:"check", nav:"Verify proofs", name:"Verify an Elm project end to end",
+    lead:"What happens from the moment you point elm-prove at a folder of Elm files until it prints PASS.",
+    actors:["cli","front","tactic","check","spec"],
+    steps:[
+      [0,1,"Read your Elm files","Load every .elm file from disk and reject broken UTF-8 text or syntax errors before doing any proof work.","prove","verifyProjectFor"],
+      [1,4,"Lock down the program","Translate Elm into a small core language. The kernel throws away untrusted flags, installs standard prelude definitions, type-checks every function, and confirms all case expressions are exhaustive.","spec","prepare"],
+      [1,2,"Read the questions first","Separate termination measures, theorems, and preconditions. Pull out the exact mathematical claim to prove before any tactics run, so search can never rewrite the question.","goal","extractTopGoalWarm"],
+      [2,3,"Search for a proof recipe","Follow the hints you wrote (like refl, rewrite, omega, induct, or auto) to build a numbered list of steps that tries to justify the claim.","elaborate","buildTopTheorem"],
+      [3,4,"Unpack proof shortcuts","Expand compressed steps, such as multi-step computation shortcuts, into individual elementary logic rules.","check","accept"],
+      [4,3,"Check every rule from scratch","The kernel checks each rule independently: types agree, arithmetic stays within target bounds, and assumptions are tracked. Only passing steps earn a sealed Theorem.","spec","step"],
+      [4,0,"Confirm nothing is left open","Make sure no unproven assumptions or dangling local variables remain and that the final theorem matches your source claim exactly. Only then report PASS or save a bundle.","verify","verifyObligation"]
+    ],
+    note:"Search and parsing have zero power to mint a theorem. Even a serious bug in tactic search can only produce a recipe that the kernel rejects.",
+    next:"lcf"
+  },
+  {
+    id:"lcf", nav:"LCF trust gate", name:"Cross the LCF trust boundary",
+    lead:"How a small locked kernel prevents bugs in the larger search engine from ever certifying a false claim.",
+    actors:["tactic","check","spec","elm","typing"],
+    steps:[
+      [0,1,"Hand over an untrusted recipe","Tactic search finishes with plain data: an array of numbered step instructions. Nothing in this array is trusted yet.","build","runGoalProof"],
+      [1,2,"Translate shortcuts to basic rules","The checker converts each instruction into primitive logic rules, allowing a step to reference only theorems already sealed by the kernel.","check","expandToSpec"],
+      [2,4,"Verify types and pattern coverage","Before a rule fires, the type checker confirms every term is well-typed, every case split covers all cases, and every induction targets an inhabited type.","typing","judgeChecked"],
+      [2,3,"Check one evaluation step","When a proof simplifies an expression, the evaluator takes one strict Elm step and checks that concrete or symbolic arithmetic cannot silently overflow.","elm","stepTotal"],
+      [2,2,"Protect polymorphism and bounds","The kernel keeps shared type variables locked across premises, prevents Float-breaking laws on polymorphic numbers, and rejects oversized proof trees.","spec","ruleContextWith"],
+      [2,1,"Seal the step as a Theorem","If every premise and check holds, the kernel wraps the result in its private Theorem type. Elm's compiler makes forging this value impossible elsewhere.","spec","step"],
+      [2,0,"Match the original claim","At the end of the recipe, the kernel checks that the sealed theorem has zero leftover assumptions and proves the exact statement read from source.","spec","closed"]
+    ],
+    note:"Automated architecture tests even try compiling four fake-proof Elm files to prove the Elm compiler blocks anyone from forging a theorem or environment.",
+    next:"selfcheck"
+  },
+  {
+    id:"selfcheck", nav:"Self-check", name:"Verify the checker against the kernel",
+    lead:"The prover checks a mathematical proof that its own certificate checker never accepts anything the core kernel would reject.",
+    actors:["cli","front","self","check","spec"],
+    steps:[
+      [0,1,"Load the prover's own source","Read the checker code, the kernel code, and the 82 proof lemmas about how the evaluator and checker behave.","cli","checking"],
+      [1,2,"Lock all 82 expected claims","Build all 82 theorem statements directly in code inside the bootstrap oracle, completely independent of the proof files being tested.","self","requirements"],
+      [1,3,"Prove the building blocks","Verify small helper theorems first: strict evaluation order, record stability, step expansion, and fold invariants.","prove","verifySelfCheck"],
+      [3,4,"Prove universal checker soundness","Verify the headline theorem: for every program, every goal, and every certificate, if the checker accepts it, the core kernel can derive it.","checkproof","acceptSound"],
+      [4,2,"Compare against pinned statements","Confirm that the checker function has the expected type and that every one of the 82 proven theorems matches its locked statement word for word.","self","acceptSignature"],
+      [4,0,"Report 82/82 verified","Only when all 82 pinned theorems close cleanly with zero errors does self-check report PASS.","cli","execute"]
+    ],
+    note:"Mutation tests deliberately weaken every one of the 82 theorems and break the checker in 12 ways to prove self-check catches both.",
+    next:"targets"
+  },
+  {
+    id:"targets", nav:"Numeric targets", name:"Choose Pure Math, JS, or Eco Native",
+    lead:"Integers behave differently in pure math, JavaScript, and 64-bit native code. You pick which world to prove against, and the kernel enforces its rules.",
+    actors:["cli","gate","spec","elm","typing"],
+    steps:[
+      [0,1,"Pick a numeric world","Choose exact (pure math, default), js (browser/Node Elm), eco-native (64-bit signed ints), or all (runs both JS and Eco separately). Unknown names fail immediately.","targets","parse"],
+      [1,2,"Lock the world into the environment","Each target builds its own kernel environment with that runtime's integer rules baked in, so proofs from one world cannot leak into another.","prove","verifyProjectFor"],
+      [2,3,"Evaluate integer operations","Exact checks pure integer math; JS enforces 53-bit safe integers and 32-bit division; Eco wraps 64-bit add/sub/mul and defines divide-by-zero as 0.","numeric","calculate"],
+      [2,3,"Guard against hidden overflow","On JS, every arithmetic intermediate must be proven safe. On Exact, symbolic variables stay mathematical while concrete overflows and runaway loops are rejected.","elm","safeArithmeticWithCache"],
+      [2,4,"Stop Float-breaking laws","Because Elm's polymorphic number includes Float (with -0.0 and non-wrapping floats), wrapping or -0 steps lock the theorem to Int so Float callers cannot break it.","spec","restrictDomain"],
+      [2,1,"Tag results by target","Each target produces its own report and versioned trace. Asking for all targets passes only when both JS and Eco pass independently.","targets","version"]
+    ],
+    note:"Test suites compile real Elm 0.19.2 and Eco v0.2.0 executables on 130+ arithmetic pairs and -0.0 edge cases to confirm the kernel matches reality.",
+    next:"replay"
+  },
+  {
+    id:"replay", nav:"Replay bundle", name:"Re-check a saved proof bundle",
+    lead:"Anyone can re-verify a saved .cert.json bundle without trusting the tactic search that created it.",
+    actors:["cli","gate","front","check","spec"],
+    steps:[
+      [0,1,"Validate raw bytes and JSON","Check strict UTF-8 and scan the raw JSON text before parsing so lone surrogates, huge rounded integers, and underflowing floats are rejected early.","input","bundle"],
+      [1,2,"Re-read claims from source","Parse your Elm files the exact same way a fresh check does and extract every claim that must be proved directly from source.","prove","replayProjectFor"],
+      [2,1,"Require exact obligation match","Reject empty bundles, duplicate names, missing proofs, or extra claims. Every source obligation must be accounted for one-to-one.","prove","replayProjectFor"],
+      [1,3,"Upgrade older Int binders safely","If an older bundle wrote Int where the current type checker infers polymorphic number, migrate matching binders while guarding against shared-node blowups.","verify","restoreBinders"],
+      [3,4,"Re-check every step in the kernel","Skip tactic search completely. Run the checker and, with --spec, independently replay every elementary kernel rule under a strict work budget.","spec","replaySteps"],
+      [4,0,"Accept only closed theorems","Verify that every replayed theorem closes against the source goal for every target recorded in the bundle.","verify","verifyObligation"]
+    ],
+    note:"Because replay ignores the goal text inside the JSON and re-derives every claim from your Elm source, a tampered certificate cannot sneak past.",
+    next:"termination"
+  },
+  {
+    id:"termination", nav:"3-pass admission", name:"Prove termination, theorems, then contracts",
+    lead:"A recursive function cannot be treated as always-terminating until its measure is proved, so every project runs in three strict passes.",
+    actors:["front","gate","spec","elm","tactic"],
+    steps:[
+      [0,1,"Sort the proof file once","Split proof declarations into termination measures (terminatesBy), regular theorems (claim), and function preconditions (requires).","obligations","classify"],
+      [1,2,"Pass 1: Generate descent obligations","For every measured recursive function, locate every recursive call and create proof goals showing the measure stays non-negative and strictly shrinks.","spec","measureObligations"],
+      [4,2,"Prove termination before trusting it","Run tactics and the kernel on those goals. Only after every call site closes does the kernel mark the function total.","spec","admitMeasured"],
+      [4,2,"Pass 2: Verify theorems in order","Prove each theorem from top to bottom using the updated environment. Each closed theorem becomes available as a reusable lemma for later proofs.","prove","verifyProjectFor"],
+      [0,2,"Pass 3: Find every guarded call","Scan your application code for every call to a function protected by a requires precondition, recording the surrounding if and case guards.","sites","collect"],
+      [2,1,"Prove calls or mark Registered","Prove the precondition holds at every call site. If a precondition has zero call sites yet, mark it Registered instead of Proved so empty checks never pass.","verify","status"]
+    ],
+    note:"Termination and contracts share the exact same call-site scanner so branch guards are collected identically in both passes.",
+    next:"cli"
+  },
+  {
+    id:"cli", nav:"CLI & publish", name:"Read files and save bundles atomically",
+    lead:"All policy lives in pure Elm; the 54-line Node wrapper only runs six low-level filesystem actions when Elm asks.",
+    actors:["you","node","cli","fs"],
+    steps:[
+      [0,1,"Start the command","Node loads the compiled Elm worker, passes your arguments and project path, and sets the exit code to 1 by default so any crash fails closed.","bin","files"],
+      [1,2,"Request one file action at a time","Elm asks Node for a single read, directory listing, stat, or write and attaches the exact continuation waiting for that reply.","cli","advance"],
+      [2,3,"Collect Elm files safely","Walk the requested directories while skipping hidden and build folders, tracking file inodes to stop symlink loops, and validating strict UTF-8.","cli","sources"],
+      [2,2,"Run all verification in Elm","Execute check, replay, or self-check purely in Elm. Escape control characters in error messages so untrusted names cannot forge terminal output.","main","runCommand"],
+      [2,3,"Guard destination before writing","When saving a bundle, refuse .elm paths, refuse read-only targets or directories, and make sure the destination inode is not one of the input files.","cli","publish"],
+      [1,3,"Swap the bundle atomically","Create a private 0700 temp folder next to the destination, write the JSON with 0600 permissions, rename it into place atomically, and clean up.","bin","publish"]
+    ],
+    note:"Failed verification runs never touch disk, so an existing valid certificate bundle is never overwritten by a broken run.",
+    next:"gates"
+  },
+  {
+    id:"gates", nav:"Quality gates", name:"Guard the prover with tests and mutants",
+    lead:"An Elm-driven test harness checks module boundaries, compares against real compilers, and deliberately injects bugs into the kernel to confirm tests catch them.",
+    actors:["runner","arch","oracles","spec"],
+    steps:[
+      [0,1,"Enforce architecture and privacy","Parse all 25 prover modules to enforce TCB dependency rules, file size ceilings, tail recursion, explicit wildcards, and opaque types.","arch","run"],
+      [0,2,"Compile proofs with real Elm","Compile the Proof library, self-proofs, and all three example projects with stock elm make to guarantee zero syntax drift.","runner","sources"],
+      [0,2,"Compare against real runtimes","Run 190 generated expressions and 66 projects through real elm make + Node, plus 130 arithmetic pairs through Eco v0.2.0 native binaries.","probes","eco"],
+      [0,3,"Run unit, scale, and CLI suites","Execute 234 Elm tests, 46 worker regressions, 18 CLI and npm-pack sandbox tests, legacy replay migrations, and exponential-DoS scale tests.","runner","childJob"],
+      [0,3,"Inject 89 live kernel bugs","Break the checker in 12 ways, weaken all 82 self-check statements, and compile 77 targeted mutations in Elm, Spec, and Check; every mutant must fail.","branch","run"],
+      [0,3,"Run final live self-check","Execute the built CLI self-check binary and confirm exact 82/82 verified output before the suite can exit 0.","runner","selfCheck"]
+    ],
+    note:"CI runs the full release suite on every push with read-only permissions and verifies the SHA-256 hash of the downloaded Eco compiler archive.",
+    next:"check"
+  }
+];
+const flowCode = {
+  check: {
+    file:"examples/stack/proofs/StackProofs.elm",
+    code:`peekPush : a -> Stack a -> Proof
+peekPush x s =
+    claim (equal (Stack.peek (Stack.push x s)) (Just x)) refl
+
+appendEmpty : Stack a -> Proof
+appendEmpty s =
+    case s of
+        Empty ->
+            claim (equal (Stack.append Empty Empty) Empty) refl
+
+        Push x rest ->
+            claim (equal (Stack.append (Push x rest) Empty) (Push x rest))
+                (rewrite (appendEmpty rest) refl)`
+  },
+  lcf: {
+    file:"src/Prover/Spec.elm",
+    code:`-- Opaque in Spec.elm: untrusted code cannot construct Theorem or Environment
+type Environment
+    = Environment Program Elm.ArithmeticCache
+
+step : Environment -> Rule -> List Theorem -> Maybe Theorem
+
+closed : Formula -> Theorem -> Bool`
+  },
+  selfcheck: {
+    file:"proofs/CheckProof.elm",
+    code:`acceptSound : Environment -> Formula -> Certificate -> Proof
+acceptSound prog goal cert =
+    claim
+        (implies (equal (Check.accept prog goal cert) True)
+            (equal (Spec.derives prog goal
+                (Maybe.withDefault [] (Check.expandToSpec prog cert))) True)
+        )
+        (rewrite (expandedTrace prog cert)
+            (use (acceptFoldSound prog goal cert)))`
+  },
+  targets: {
+    file:"src/Prover/Numeric.elm",
+    code:`type Target
+    = Exact        -- mathematical Int, safe concrete reductions
+    | JavaScript   -- safe 53-bit intermediates, 32-bit ToInt32 (//)
+    | EcoNative    -- signed 64-bit wrapping, div/mod by 0 yields 0`
+  },
+  replay: {
+    file:"src/Prover/Prove.elm",
+    code:`-- Replay never calls tactic search; source files alone define the obligations
+replayProjectFor :
+    Num.Target
+    -> List SourceFile
+    -> List { name : String, certificate : Certificate }
+    -> VerifyReport`
+  },
+  termination: {
+    file:"examples/merge/proofs/MergeProofs.elm + OperationLedgerProofs.elm",
+    code:`-- Pass 1: prove termination before marking Merge.weave total
+weaveTerminates : List Int -> List Int -> Proof
+weaveTerminates xs ys =
+    terminatesBy (Merge.weave xs ys) (List.length xs + List.length ys)
+
+-- Pass 3: check precondition at every call site in the app
+startRequiresQueued : Operation -> Proof
+startRequiresQueued op =
+    requires (OperationLedger.isQueued op) (OperationLedger.startOperation op)`
+  },
+  cli: {
+    file:"src/Prover/Cli.elm",
+    code:`-- Single port continuation: each disk reply resumes only its caller
+type Step
+    = Exit Bool String
+    | Error String
+    | Request String String E.Value (Result Failure E.Value -> Step)`
+  },
+  gates: {
+    file:"tests/Architecture.elm",
+    code:`-- Trusted Computing Base dependency allowlist enforced on every test run
+trusted : Dict String (List String)
+trusted =
+    Dict.fromList
+        [ ( "Graph", [ "Dict", "Set" ] )
+        , ( "Int64", [] )
+        , ( "Numeric", [ "Prover.Int64" ] )
+        , ( "Elm", [ "Dict", "Set", "Prover.Graph", "Prover.Int64", "Prover.Numeric" ] )
+        , ( "Coverage", [ "Dict", "Set", "Prover.Elm" ] )
+        , ( "Sites", [ "Dict", "Set", "Prover.Elm" ] )
+        , ( "Typing", [ "Dict", "Set", "Prover.Elm", "Prover.Coverage" ] )
+        , ( "Spec", [ "Array", "Dict", "Set", "Prover.Elm", "Prover.Typing", "Prover.Sites", "Prover.Numeric" ] )
+        ]`
+  }
+};
+const flowById = id => flows.find(f => f.id === id);
+const sourcesFor = flow => Array.from(new Set(flow.steps.map(s => src[s[4]])));
+
+function chart(f, print = false) {
+  const count = f.actors.length, tag = print ? "div" : "button";
+  const people = f.actors.map(name => {
+    const [label, short, shape, color = ""] = actors[name];
+    return `<span class="actor ${color}" title="${label}">${icon(shape)}<span class="full">${label}</span><span class="alias">${short}</span></span>`;
+  }).join("");
+  const rows = f.steps.map(([from, to, label], i) => {
+    const same = from === to;
+    const left = same ? (from + 0.5) * 100 / count : (Math.min(from, to) + 0.5) * 100 / count;
+    const width = same ? 0 : Math.abs(from - to) * 100 / count;
+    const direction = actors[f.actors[from]][0] + " to " + actors[f.actors[to]][0];
+    const arrowMarkup = same
+      ? `<span class="arrow" style="left:calc(${left}% - 4px);width:12px"></span>`
+      : `<span class="arrow ${from > to ? "back" : ""}" style="left:${left}%;width:${width}%"><b></b></span>`;
+    return `<${tag} class="row" ${print ? "" : `data-step="${i}" aria-pressed="false"`}>
+        <span class="row-text"><span class="number">${i + 1}</span> ${label}${print ? "" : `<span class="sr-only">. ${direction}.</span>`}</span>
+        <span class="tracks" aria-hidden="true">${"<i></i>".repeat(count)}${arrowMarkup}</span>
+      </${tag}>`;
+  }).join("");
+  return `<div class="chart" style="--cols:${count}">
+    <div class="chart-head"><span>What happens</span><div class="people">${people}</div></div>
+    ${rows}
+  </div>`;
+}
+
+const pairText = (f, step) => step.slice(0, 2).map(n => actors[f.actors[n]][0]);
+function sequence(f) {
+  const options = flows.map(g => `<option value="${g.id}" ${f === g ? "selected" : ""}>${g.nav}</option>`).join("");
+  const menu = flows.map(g => `<a href="#flow/${g.id}" ${f === g ? 'aria-current="page"' : ""}>${g.nav}</a>`).join("");
+  const transcript = f.steps.map((step, i) => {
+    const [a, b] = pairText(f, step);
+    return `<li><span class="number">${i + 1}</span><div><strong>${a} to ${b} | ${step[2]}</strong><p>${step[3]}</p></div></li>`;
+  }).join("");
+  return title(f.name, f.lead, `<label class="picker mobile">Interaction<select id="flow-picker">${options}</select>${icon("down")}</label>`) +
+    `<nav aria-label="Interaction diagrams" class="flow-menu">${menu}</nav>
+    <section class="frame sequence" aria-label="${f.name}">
+      <div class="figure">
+        ${chart(f)}
+        <div class="chart-foot"><span>Read from top to bottom. Select any step for details.</span><span class="key">Use Left and Right arrows to step through</span></div>
+      </div>
+      <aside class="side flow-side">
+        <div class="step-heading" id="count"></div>
+        <div class="progress" aria-hidden="true"><i id="meter"></i></div>
+        <div class="ctl-group" role="group" aria-label="Diagram playback">
+          <button class="control" id="previous" aria-label="Previous step" title="Previous step">${icon("left")}</button>
+          <button class="control fill play" id="play">${icon("play")}Play</button>
+          <button class="control" id="next" aria-label="Next step" title="Next step">${icon("right")}</button>
+        </div>
+        <div id="step-info" aria-live="polite" aria-atomic="true"></div>
+      </aside>
+    </section>
+    ${flowCode[f.id] ? `<div class="flow-code">${elmBlock(flowCode[f.id].code, "Elm in this flow", flowCode[f.id].file)}</div>` : ""}
+    <details class="disclosure"><summary>Read the whole sequence ${icon("down")}</summary>
+      <ol class="script-list">${transcript}</ol>
+    </details>
+    <nav class="journey-links" aria-label="Related diagrams">
+      <a href="#map">${icon("left")}System map</a>
+      <a href="#flow/${f.next}">${flowById(f.next).name}${icon("right")}</a>
+    </nav>`;
+}
+
+let flow = null, currentStep = 0, timer = null;
+function playbackButton() {
+  if (!flow) return;
+  const last = currentStep === flow.steps.length - 1;
+  byId("play").innerHTML = timer !== null ? icon("pause") + "Pause" : last ? icon("again") + "Replay" : icon("play") + "Play";
+}
+function stop() {
+  if (timer !== null) window.clearInterval(timer);
+  timer = null;
+  if (flow && byId("play")) playbackButton();
+}
+function showStep(position, updateLocation = true) {
+  const n = flow.steps.length;
+  currentStep = Math.max(0, Math.min(position, n - 1));
+  const step = flow.steps[currentStep];
+  const [a, b] = pairText(flow, step);
+  main.querySelectorAll("[data-step]").forEach((row, i) => row.setAttribute("aria-pressed", String(i === currentStep)));
+  byId("count").textContent = `Step ${currentStep + 1} of ${n}`;
+  byId("meter").style.width = (currentStep + 1) / n * 100 + "%";
+  byId("previous").disabled = currentStep === 0;
+  byId("next").disabled = currentStep === n - 1;
+  byId("step-info").innerHTML = `<div class="info-body">
+    <div class="pair">${a}${icon("right")}${b}</div>
+    <h2>${step[2]}</h2><p>${step[3]}</p>
+    <p class="fact">${flow.note}</p>
+    <div class="info-tail">${sourceList([src[step[4]], step[5]], "Source file and symbol")}</div>
+  </div>`;
+  if (currentStep === n - 1) stop();
+  playbackButton();
+  if (updateLocation) setFragment(`flow/${flow.id}/${currentStep + 1}`);
+}
+function bindSequence(selected, step) {
+  flow = selected;
+  byId("flow-picker").onchange = ev => { location.hash = "flow/" + ev.target.value; };
+  byId("previous").onclick = () => { stop(); showStep(currentStep - 1); };
+  byId("next").onclick = () => { stop(); showStep(currentStep + 1); };
+  byId("play").onclick = () => {
+    if (timer !== null) { stop(); return; }
+    if (currentStep === flow.steps.length - 1) showStep(0);
+    timer = window.setInterval(() => showStep(currentStep + 1), 6200);
+    playbackButton();
+  };
+  main.querySelectorAll("[data-step]").forEach((row, i) => {
+    row.onclick = () => {
+      stop(); showStep(i);
+      if (narrow.matches) {
+        const detail = byId("step-info").getBoundingClientRect();
+        if (detail.top > innerHeight * 0.77) main.querySelector(".flow-side").scrollIntoView({ block: "center" });
+      }
+    };
+  });
+  showStep(step, false);
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) stop(); });
+document.addEventListener("keydown", event => {
+  if (!flow || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+      event.target.tagName === "SELECT" || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+  event.preventDefault();
+  stop();
+  showStep(currentStep + (event.key === "ArrowRight" ? 1 : -1));
+  if (event.target.hasAttribute?.("data-step")) main.querySelector(`[data-step="${currentStep}"]`).focus();
+});
+
+// Proof lifecycle states matching Prove.runProject, Spec.prepare, Check.accept, and Verification.ProofResult.
+const states = [
+  ["Lowered","Parse & lower","Read ordinary Elm",1,2,"",
+   "Reads your .elm files, resolves which import each name points to, and simplifies Elm syntax into a small core expression language.",
+   "Broken UTF-8 text, syntax errors, symlink loops, or a fake Proof module stop the run immediately as Invalid."],
+  ["Prepared","Admit program","Type-check & lock",2,2,"",
+   "The kernel drops any untrusted flags, loads the chosen target's prelude, type-checks every function, verifies pattern exhaustiveness, and seals the program.",
+   "Ill-typed Elm, bad record extensions, lone UTF-16 surrogates, or pattern-coverage budget overflow reject the whole program."],
+  ["Classified","Classify & order","Sort the 3 passes",3,2,"",
+   "Splits proof declarations once into three ordered buckets: termination measures first, regular theorems second, and call-site preconditions last.",
+   "Empty projects or malformed proof shapes fail immediately so nothing passes vacuously."],
+  ["Measured","Admit measures","Prove termination",3,3,"conditional",
+   "Generates proof goals showing each recursive function's measure stays non-negative and shrinks on every recursive call. Once proved, the kernel marks the function total.",
+   "Polymorphic number functions are never quietly narrowed to Int; if any measure fails, the function stays non-total."],
+  ["Extracted","Extract goal","Pin the question",4,2,"",
+   "Reads the exact mathematical statement to prove directly from your source file, keeping nested polymorphic variables separate from outer ones.",
+   "During replay, source alone decides what must be proved; a saved certificate can never substitute an easier claim."],
+  ["Elaborated","Search recipe","Run untrusted tactics",5,2,"",
+   "Runs your proof hints (refl, auto, omega, rewrite, induct, use) to assemble a numbered recipe of proof steps.",
+   "If search gets stuck, the claim is Rejected cleanly; a buggy tactic still cannot forge a theorem."],
+  ["Replayed","Replay bundle","Skip tactic search",5,3,"recover",
+   "In replay mode, skips proof search completely, looks up the saved recipe by exact claim name, and safely upgrades older Int binders when needed.",
+   "Missing, duplicate, extra, or cyclic-DAG entries fail closed immediately."],
+  ["Checked","Check every step","Unpack & validate",6,2,"",
+   "Unpacks proof shortcuts into elementary logic rules and checks every rule in the kernel: types, safe arithmetic, signed zero, and type-variable scope.",
+   "Any invalid rule, concrete JS overflow, Float-breaking law, or work-budget overflow rejects the claim."],
+  ["Closed","Close theorem","Zero open assumptions",7,2,"",
+   "Confirms that zero unproven assumptions or dangling local variables remain and that the final sealed theorem matches the source claim.",
+   "Open hypotheses or leaked local variables cannot close a proof."],
+  ["Verified","Closed proof","Status Proved",8,2,"end",
+   "Wraps the sealed theorem and its recipe as reusable evidence. Later theorems can build on it, and the CLI can save the bundle atomically.",
+   "Saved bundles re-check deterministically across Exact, JS, and Eco Native."],
+  ["Invalid","Invalid","Bad input or types",1,1,"exception standalone",
+   "Stops the whole run when files, syntax, types, pattern coverage, or replay bundle coverage fail before individual proofs can succeed.",
+   "Exits non-zero and never writes a certificate bundle."],
+  ["Rejected","Rejected","Proof failed",6,1,"exception",
+   "Marks a claim unproved when tactics cannot solve it or when the kernel rejects any step or budget.",
+   "Marks the run Unproved, exits non-zero, and blocks bundle saving."],
+  ["Registered","Registered","0 call sites yet",7,1,"conditional",
+   "Records a requires precondition that had zero matching call sites in the scanned files, so there was nothing to prove yet.",
+   "A run with only Registered rows finishes as RegisteredOnly, never Proved."]
+];
+const stateById = id => states.find(s => s[0] === id);
+const stageLead = "Each proof travels through one strict pipeline from plain Elm source to a sealed theorem. Pick any stage to see what it does and how it fails closed.";
+
+function stageMap(print = false) {
+  const tag = print ? "div" : "button";
+  const buttons = states.map(([id, label, sub, r, c, cls]) => {
+    const side = ["", "left", "central", "right"][c];
+    return `<${tag} class="state ${side} ${cls}" style="grid-area:${r}/${c}" ${print ? "" : `data-state="${id}" aria-pressed="${id === "Checked"}"`}>
+        ${label}<small>${sub}</small></${tag}>`;
+  }).join("");
+  return `<div class="figure">
+    <div class="map-top"><div class="area-title">${icon("kernel")}Verification stages</div>
+      <span class="hint">Dashed branches are conditional or replay paths</span></div>
+    <div class="state-map">
+      ${buttons}
+      <div class="turn up" style="grid-area:2/3"><span>Admit total</span></div>
+      <div class="turn down" style="grid-area:6/3"><span>Verify trace</span></div>
+      <div class="state-label" style="grid-area:4/1">Source alone defines every goal.</div>
+      <div class="state-label" style="grid-area:8/3">Reuse lemma in later proofs.</div>
+    </div>
+  </div>`;
+}
+
+const baseStageFiles = [src.prove, src.verify, src.check, src.spec];
+function stageInfo(id, mobile = false) {
+  const [key, label, sub, r, c, cls, meaning, fail] = stateById(id);
+  return `<div class="info-title">${icon("kernel")}Verification stage</div>
+    <div class="info-body">
+      <h2 ${mobile ? 'id="detail-heading"' : ""}>${label}</h2><code class="stage-code">${key} | ${sub}</code>
+      <p>${meaning}</p><p class="fact"><strong>How it fails closed</strong>${fail}</p>
+      <div class="info-tail">${sourceList(baseStageFiles)}${link("flow/lcf", "Trace the LCF trust boundary")}</div>
+    </div>`;
+}
+function lifecycle() {
+  return title("How a claim becomes a theorem", stageLead) +
+    `<section class="frame" aria-label="Verification lifecycle stages">${stageMap()}
+      <aside class="side aside-selection" aria-live="polite" aria-atomic="true">${seal}<div id="component-info">${stageInfo("Checked")}</div></aside>
+    </section>
+    <div class="stage-guide">
+      <p><strong>Check mode.</strong> Generates candidate certificates with untrusted tactics, expands every node through Check.accept, and closes opaque Spec.Theorems across Pass 1 (measures), Pass 2 (theorems), and Pass 3 (contracts).</p>
+      <p><strong>Replay mode.</strong> Skips tactic search entirely. Re-extracts all obligations from source, checks exact bundle coverage, migrates compatible legacy binders safely, and replays through Check.accept plus Spec.replaySteps.</p>
+    </div>
+    <details class="disclosure"><summary>Read all 13 verification stages ${icon("down")}</summary>
+      <ol class="script-list">${states.map(s => `<li><div><strong>${s[1]} | <code>${s[0]}</code></strong><p>${s[6]}</p><p><b>Fail-closed rule:</b> ${s[7]}</p></div></li>`).join("")}</ol>
+    </details>`;
+}
+
+const directory = [
+  ["Trusted Computing Base (8 modules, 8,523 lines)",[
+    ["Kernel & call sites (2,364 lines)","Spec.elm (2,023) owns the 32 primitive inference rules, opaque Theorem and Environment types, NumericDomain, narrowed Eq sorts, and O(1) Tree metadata. Sites.elm (341) collects guarded call sites.",["src/Prover/Spec.elm","src/Prover/Sites.elm"]],
+    ["Operational & numeric core (4,155 lines)","Elm.elm (3,470) owns strict CBV reduction and fail-closed StepFrame + Kleene SlotSpec safe arithmetic. Numeric.elm (308), Int64.elm (255), and Graph.elm (122) define target algebras and SCC ordering.",["src/Prover/Elm.elm","src/Prover/Numeric.elm","src/Prover/Int64.elm","src/Prover/Graph.elm"]],
+    ["Typing & pattern coverage (2,004 lines)","Typing.elm (1,745) owns HM inference, recursive row validation, trait laws, incremental let generalization, and budgeted inhabitation (4,096). Coverage.elm (259) runs budgeted Maranget exhaustiveness (131,072).",["src/Prover/Typing.elm","src/Prover/Coverage.elm"]]
+  ]],
+  ["Untrusted frontend, search, checker & CLI (17 modules, 12,192 lines)",[
+    ["Checker, gate & bootstrap (2,053 lines)","Check.elm (594) expands 33 CertNode constructors into Spec rules and is self-verified by proofs/CheckProof.elm. Verification.elm (485) owns ClosedProof. Targets.elm (170) dispatches targets. Self.elm (804) pins 82 bootstrap statements.",["src/Prover/Check.elm","src/Prover/Verification.elm","src/Prover/Targets.elm","src/Prover/Self.elm"]],
+    ["Frontend & obligations (3,132 lines)","Resolve.elm (965), Lower.elm (1,054), Goal.elm (648), and Obligations.elm (465) parse ordinary Elm, resolve imports and prefixes, lower expressions, and classify measures, theorems, and contracts.",["src/Prover/Resolve.elm","src/Prover/Lower.elm","src/Prover/Goal.elm","src/Prover/Obligations.elm"]],
+    ["Tactic search & elaboration (4,768 lines)","Prove.elm (286), Elaborate.elm (905), Search.elm (1,382), Rewrite.elm (586), Arithmetic.elm (1,057), and Build.elm (552) run proof search and build candidate certificate DAGs.",["src/Prover/Prove.elm","src/Prover/Elaborate.elm","src/Prover/Search.elm","src/Prover/Rewrite.elm","src/Prover/Arithmetic.elm","src/Prover/Build.elm"]],
+    ["CLI, JSON & Node shell (2,239 lines + 54 JS)","Cli.elm (535), Input.elm (323), Main.elm (1,381), and bin/elm-prove.js (54) own CLI policy, strict UTF-8 and JSON scanning, worker codec, and atomic 0600 bundle publishing.",["bin/elm-prove.js","src/Prover/Cli.elm","src/Prover/Input.elm","src/Prover/Main.elm"]]
+  ]]
+];
+
+const terms = [
+  ["Kernel & verification concepts",[
+    ["LCF architecture","An inference kernel exposes an opaque Theorem type constructible only through small audited rules (Spec.step). Untrusted tactics can search freely without weakening soundness."],
+    ["CheckProof.acceptSound","Universal self-check theorem proving that whenever Check.accept prog goal cert returns True, the expanded primitive Spec.Rule list derives goal from prog."],
+    ["Opaque types","Spec.Theorem, Spec.Environment, Verification.ClosedProof, Int64.Int64, and Elm.ArithmeticCache hide their constructors so untrusted code cannot forge values."],
+    ["StepFrame & Kleene SlotSpec","Fail-closed safe-arithmetic inspection in Elm.elm. Keeps enclosing application frames attached and summarizes recursive calls with sound interval/structure fixed points instead of discarding callees."],
+    ["Proved vs RegisteredOnly","A requires contract with zero call sites produces Registered. A report only reaches Status Proved when at least one obligation is Verified and zero obligations are Rejected or Invalid."]
+  ]],
+  ["Numeric & type guarantees",[
+    ["Exact target (exact-int-v1)","Default mathematical integer algebra. Symbolic Int variables obey integer arithmetic, while concrete reductions and specializations must stay within JS safe-integer bounds."],
+    ["JavaScript target (elm-js-number-i32-div-v1)","Models Elm on JS: inputs in [-(2^53 - 1), 2^53 - 1], every arithmetic intermediate requires a static safe bound, and integer division narrows through signed 32-bit ToInt32."],
+    ["Eco Native target (eco-native-i64-v1)","Models Eco 64-bit signed words: add/sub/mul wrap modulo 2^64 (preserving ring identities while breaking signed order translation), and div/mod by zero return 0."],
+    ["NumericDomain","Three-state tracker (Unrestricted, LocalInt, AllInt) on Spec.Theorem ensuring EcoNative wrapping and concrete -0 reductions never escape into polymorphic number theorems falsifiable at Float."],
+    ["Rigid context & narrowed Eq","Type variables shared between Theorem.context and Theorem.conclusion stay rigidly coupled, and private Spec.Tree Eq nodes retain narrowed sorts across RCtorInj, RStepTotal, and RSubst."]
+  ]]
+];
+
+function references(groups) {
+  return `<div class="ref">${groups.map(([label, entries]) => `<section><h2>${label}</h2><dl>
+      ${entries.map(([term, def, paths]) => `<div><dt>${term}</dt><dd>${def}${paths ? sourceList(paths, "") : ""}</dd></div>`).join("")}
+    </dl></section>`).join("")}</div>`;
+}
+function reference() {
+  return title("Prover reference", "Core verification terms, followed by the exact module layout and trust-boundary line budgets at commit e8d90ff.") +
+    references(terms) + references(directory) +
+    `<section class="disclosure" style="padding:20px"><h2>Start from a CLI command</h2>
+      <div class="routes">${[
+        ["elm-prove check examples/stack","check"],
+        ["elm-prove check --target=all","targets"],
+        ["elm-prove check --certificate=out.json","cli"],
+        ["elm-prove replay out.json --spec","replay"],
+        ["elm-prove self-check","selfcheck"],
+        ["npm run test:release -- eco","gates"]
+      ].map(([cmd, id]) => `<a href="#flow/${id}"><code>${cmd}</code></a>`).join("")}</div>
+    </section>`;
+}
+
+// Complete multi-page A4 landscape printable guide regardless of active tab.
+const printPages = [
+  ["map","System map"], ["elm","What Elm proofs look like"], ["inside","Trust boundary and modules"], ["lifecycle","Proof lifecycle"],
+  ...flows.map(f => [f.id, f.name]), ["words","Prover glossary"]
+];
+function printPage(id, heading, lead, contents) {
+  const num = printPages.findIndex(([name]) => name === id) + 1;
+  return `<section class="sheet" id="sheet-${id}">
+    <div class="print-head"><span class="brand">${mark}elm-prove</span><span>Prover architecture &nbsp;|&nbsp; Elm 0.19.2 &nbsp;|&nbsp; LCF kernel</span></div>
+    <div class="print-caption"><h1>${heading}</h1><p>${lead}</p></div>
+    ${contents}
+    <div class="print-foot"><span>elm-prove v0.1.0 &nbsp;|&nbsp; Source snapshot <code>e8d90ff</code></span>
+      ${id === "map" ? "<span>Architecture, trust boundary, and verification flows</span>" : '<a href="#sheet-map">Return to the system map</a>'}
+      <span>${num} / ${printPages.length}</span></div>
+  </section>`;
+}
+function sourceLine(paths) {
+  return `<div class="sources"><strong>Source files</strong>${paths.map(path => `<code>${path}</code>`).join("")}</div>`;
+}
+function printFlow(f) {
+  const reading = f.steps.map((step, i) => `<p><b>${i + 1}.</b> ${step[3]}</p>`).join("");
+  return printPage(f.id, f.name, f.lead,
+    `<div class="print-cols print-flow"><div>${chart(f, true)}</div><section class="steps"><h2>What each step enforces</h2>${reading}</section></div>
+      <div class="callout">${f.note}</div>${sourceLine(sourcesFor(f))}`);
+}
+function printAll() {
+  const index = printPages.slice(1).map(([id, name], i) => `<a href="#sheet-${id}">${name}<span>${i + 2}</span></a>`).join("");
+  const cover = printPage("map", "How elm-prove works", mapLead,
+    `<div class="print-cols">${systemMap(true)}
+      <div class="index"><h2>Inside this guide</h2>${index}<p>All 25 modules under <code>src/Prover/</code> are checked by <code>tests/Architecture.elm</code> and backed by 82 pinned self-check theorems, 234 Elm tests, and 89 kernel/checker mutations.</p></div>
+    </div>`);
+  const elmPage = printPage("elm", "What Elm proofs look like",
+    "Proofs are written in plain Elm 0.19.2 using ordinary functions from library/src/Proof.elm. Stock elm make compiles them unchanged.",
+    elmShowcase() + sourceLine(["library/src/Proof.elm","examples/stack/proofs/StackProofs.elm","examples/ledger/proofs/OperationLedgerProofs.elm","examples/merge/proofs/MergeProofs.elm","proofs/CheckProof.elm"]));
+  const inside = printPage("inside", "Where trust begins and ends",
+    "Only 8 modules (8,523 lines) belong to the Trusted Computing Base. Everything above them can suggest certificates, but only Spec.step can mint a Theorem.",
+    references(directory));
+  const stages = printPage("lifecycle", "How a claim becomes a theorem",
+    "Every claim passes from ordinary Elm source through independent goal extraction, certificate checking, and kernel closure before becoming an opaque ClosedProof.",
+    `<div class="print-cols">${stageMap(true)}<div class="stage-notes">
+      <h2>Fail-closed guarantees</h2>
+      <p><b>Before checking</b>UTF-8 decoding, parsing, import resolution, type checking, record-row validation, and pattern coverage must all succeed before any proof runs.</p>
+      <p><b>Three ordered passes</b>Pass 1 proves terminatesBy measures before marking functions total. Pass 2 verifies theorems in source order. Pass 3 checks requires call sites.</p>
+      <p><b>Replay parity</b>Replay skips tactic search completely, derives goals exclusively from Elm source, verifies exact bundle coverage, and replays every step through Check and Spec.</p>
+      <p><b>No vacuous passes</b>Empty projects fail as Invalid, and requires declarations with zero call sites yield RegisteredOnly rather than Proved.</p>
+    </div></div>
+    <div class="callout">Failed checks never publish a certificate bundle. Atomic 0600 staging protects existing valid bundles and source files on disk.</div>
+    ${sourceLine(baseStageFiles)}`);
+  const termsPage = printPage("words", "Prover glossary", "Key formal-verification concepts, numeric target algebras, and kernel invariants in elm-prove.",
+    references(terms) + sourceLine([src.spec, src.elm, src.numeric, src.typing]));
+  byId("printdoc").innerHTML = cover + elmPage + inside + stages + flows.map(printFlow).join("") + termsPage;
+}
+
+const historySpacing = 160;
+let lastWrite = -Infinity, pendingFragment;
+function setFragment(fragment) {
+  clearTimeout(pendingFragment);
+  const start = location.hash, next = "#" + fragment;
+  if (start === next) return;
+  const write = () => {
+    if (location.hash !== start) return;
+    lastWrite = performance.now();
+    try { history.replaceState(null, "", next); }
+    catch (error) {
+      if (error.name !== "SecurityError") throw error;
+    }
+  };
+  const wait = historySpacing - (performance.now() - lastWrite);
+  if (wait > 0) pendingFragment = window.setTimeout(write, wait);
+  else write();
+}
+let dialogTrigger;
+function choose(section, id, open = false) {
+  const attribute = section === "map" ? "part" : "state";
+  const content = section === "map" ? componentInfo : stageInfo;
+  main.querySelectorAll(`[data-${attribute}]`).forEach(el => {
+    el.setAttribute("aria-pressed", String(el.dataset[attribute] === id));
+  });
+  byId("component-info").innerHTML = content(id);
+  if (open && narrow.matches) {
+    dialog.querySelector(".dialog-header span").textContent = section === "map" ? "System map" : "Proof lifecycle";
+    byId("dialog-content").innerHTML = content(id, true);
+    dialogTrigger = main.querySelector(`[data-${attribute}][aria-pressed="true"]`);
+    dialogTrigger?.focus({ preventScroll: true });
+    dialog.showModal();
+    dialog.scrollTop = 0;
+  }
+}
+function render(first = false) {
+  clearTimeout(pendingFragment);
+  stop();
+  flow = null;
+  if (dialog.open) dialog.close();
+  const [key, sub, position] = location.hash.slice(1).split("/");
+  const section = ["flow", "lifecycle", "reference"].includes(key) ? key : "map";
+  document.querySelectorAll(".nav a").forEach(a => {
+    if (a.hash.slice(1).split("/")[0] === section) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  });
+  if (section === "flow") {
+    const f = flowById(sub) || flowById("check");
+    main.innerHTML = sequence(f);
+    bindSequence(f, Number.isSafeInteger(Number(position)) ? Number(position) - 1 : 0);
+  } else if (section === "reference") {
+    main.innerHTML = reference();
+  } else {
+    const map = section === "map";
+    main.innerHTML = map ? overview() : lifecycle();
+    const initial = map ? (Object.hasOwn(components, sub) ? sub : "kernel") : (stateById(sub) ? sub : "Checked");
+    choose(section, initial, Boolean(sub && initial === sub));
+    main.querySelectorAll("[data-part],[data-state]").forEach(el => {
+      el.onclick = () => {
+        setFragment(section + "/" + (el.dataset.part || el.dataset.state));
+        choose(section, el.dataset.part || el.dataset.state, true);
+      };
+    });
+  }
+  document.title = "elm-prove | " + main.querySelector("h1").textContent;
+  if (!first) {
+    main.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }
+}
+narrow.addEventListener("change", e => { if (!e.matches && dialog.open) dialog.close(); });
+dialog.addEventListener("click", e => {
+  if (e.target !== dialog) return;
+  const b = dialog.getBoundingClientRect();
+  if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) dialog.close();
+});
+dialog.addEventListener("close", () => {
+  if (dialog.open) return;
+  byId("dialog-content").replaceChildren();
+  if (dialogTrigger?.isConnected) dialogTrigger.focus({ preventScroll: true });
+  dialogTrigger = null;
+});
+document.querySelector(".skip").addEventListener("click", event => { event.preventDefault(); main.focus(); });
+window.addEventListener("hashchange", () => render());
+window.addEventListener("beforeprint", stop);
+window.addEventListener("pagehide", () => { clearTimeout(pendingFragment); stop(); });
+render(true);
+printAll();
+</script>
+</body>
+</html>
